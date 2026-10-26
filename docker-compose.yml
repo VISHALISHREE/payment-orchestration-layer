@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-payment_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment_app_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-payment_orchestration}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-payment_app} -d ${POSTGRES_DB:-payment_orchestration}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-payment_app}:${POSTGRES_PASSWORD:-payment_app_dev_password}@postgres:5432/${POSTGRES_DB:-payment_orchestration}
+    ports:
+      - "8000:8000"
+    # Migrations run on every container start (idempotent -- Alembic
+    # no-ops if already at head), so the app is always schema-current
+    # without a separate manual step. See README.md for details.
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+volumes:
+  postgres_data:
