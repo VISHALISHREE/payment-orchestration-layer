@@ -31,7 +31,27 @@ business decision for the (future) routing/retry layer, acting on a NEW
 transaction attempt (new merchant_order_id, new idempotency key), not a
 blind reclaim of this one. fail() is reserved for cases where WE don't
 know whether the work happened (an unhandled exception here, e.g.), which
-this router avoids ever reaching for a classified gateway outcome.
+this handler avoids ever reaching for a classified gateway outcome.
+
+Phase 4 addition -- gateway selection: `body.gateway` is now optional. If
+given, it's honored directly (no routing). If omitted, GatewayRouter
+(app/services/router.py) selects one BEFORE any state transition fires --
+if NO gateway is available at all (NoAvailableGatewayError: every
+candidate disabled, circuit-open, or unsupported for this payment
+method), nothing was ever attempted at any gateway, so this is treated as
+a case WE are certain about (unlike a gateway timeout): the idempotency
+key is resolved via fail() (safe to retry once circumstances change, e.g.
+a circuit recovers), not left stuck PROCESSING forever, and the
+transaction stays at CREATED (never transitions) with the attempt logged
+via log_non_transition_event().
+
+Phase 4 addition -- circuit breaker: every actual adapter call's outcome
+feeds CircuitBreakerService, per the non-negotiable rule that an open
+circuit must never be read as evidence a specific payment failed:
+CONFIRMED_SUCCESS and CONFIRMED_FAILURE both call record_success() (the
+gateway answered coherently, whichever way) -- only PENDING/AMBIGUOUS/
+UNRECOGNIZED call record_failure() (the gateway did NOT give a clean
+answer). A clean decline never counts against a gateway's health.
 """
 
 from __future__ import annotations
@@ -51,13 +71,17 @@ from app.gateways.base import MockControl
 from app.gateways.base import PaymentRequest as GatewayPaymentRequest
 from app.models.transaction import Transaction
 from app.schemas.payment import PaymentCreateRequest, PaymentResponse
+from app.services.circuit_breaker import CircuitBreakerService
 from app.services.idempotency import IdempotencyService
+from app.services.router import GatewayRouter, NoAvailableGatewayError
 from app.services.state_machine import TransactionStateMachine
 
 router = APIRouter(prefix="/api/v1", tags=["payments"])
 
 state_machine = TransactionStateMachine()
 idempotency_service = IdempotencyService()
+circuit_breaker = CircuitBreakerService()
+gateway_router = GatewayRouter(circuit_breaker)
 
 
 def _business_request_data(body: PaymentCreateRequest) -> dict[str, Any]:
@@ -145,14 +169,41 @@ def create_payment(
             details={"merchant_order_id": body.merchant_order_id},
         )
 
-    txn.gateway = body.gateway
+    if body.gateway is not None:
+        selected_gateway = body.gateway
+        routing_metadata = {"selected_gateway": selected_gateway, "selection_method": "explicit"}
+    else:
+        try:
+            winning_score = gateway_router.select(db, txn.id, payment_method=body.payment_method)
+        except NoAvailableGatewayError as exc:
+            # Nothing was ever attempted at any gateway. The Transaction
+            # row inserted above was only flushed, never committed -- roll
+            # it back so no orphaned CREATED-state row (and no dangling
+            # merchant_order_id uniqueness conflict for a future retry) is
+            # left behind. A bug found via testing: log_non_transition_event()
+            # commits internally, which would otherwise durably persist
+            # this uncommitted row the moment it's called -- so it must
+            # NOT be called here; there is nothing durable to log against
+            # once we're rolling the attempt back entirely.
+            # WE are certain no charge occurred (unlike an ambiguous
+            # gateway outcome), so fail() (safe-to-retry) is correct for
+            # the idempotency key.
+            db.rollback()
+            idempotency_service.fail(db, body.merchant_id, idempotency_key, response_code=503)
+            return error_response(503, "NO_AVAILABLE_GATEWAY", str(exc))
+        selected_gateway = winning_score.gateway
+        routing_metadata = {
+            "selected_gateway": selected_gateway,
+            "selection_method": "routed",
+            "score": float(winning_score.score),
+        }
 
-    state_machine.transition(
-        db, txn.id, "ROUTE_SELECTED", metadata={"selected_gateway": body.gateway}, created_by="api"
-    )
+    txn.gateway = selected_gateway
+
+    state_machine.transition(db, txn.id, "ROUTE_SELECTED", metadata=routing_metadata, created_by="api")
     state_machine.transition(db, txn.id, "AUTH_INITIATED", created_by="api")
 
-    adapter = MOCK_ADAPTERS[body.gateway]()
+    adapter = MOCK_ADAPTERS[selected_gateway]()
     gateway_request = GatewayPaymentRequest(
         merchant_reference=txn.merchant_order_id,
         amount_paise=txn.amount_paise,
@@ -161,6 +212,14 @@ def create_payment(
         mock=mock,
     )
     result = adapter.authorize(gateway_request)
+
+    # Circuit breaker: only ever reflects whether the GATEWAY answered
+    # coherently, never whether THIS payment was approved -- see module
+    # docstring and app/services/circuit_breaker.py.
+    if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
+        circuit_breaker.record_success(db, selected_gateway)
+    else:
+        circuit_breaker.record_failure(db, selected_gateway)
 
     gateway_response_log = {
         "category": result.category.value,
@@ -179,7 +238,7 @@ def create_payment(
             "AUTHORISED",
             gateway_reference=result.gateway_reference,
             gateway_response=gateway_response_log,
-            created_by=f"gateway:{body.gateway}",
+            created_by=f"gateway:{selected_gateway}",
         )
         response = _to_response(txn, result.category.value)
         idempotency_service.complete(
@@ -196,7 +255,7 @@ def create_payment(
             "AUTH_FAILED",
             gateway_reference=result.gateway_reference,
             gateway_response=gateway_response_log,
-            created_by=f"gateway:{body.gateway}",
+            created_by=f"gateway:{selected_gateway}",
         )
         response = _to_response(txn, result.category.value)
         idempotency_service.complete(
@@ -216,7 +275,7 @@ def create_payment(
         f"GATEWAY_OUTCOME_{result.category.value.upper()}",
         gateway_reference=result.gateway_reference,
         gateway_response=gateway_response_log,
-        created_by=f"gateway:{body.gateway}",
+        created_by=f"gateway:{selected_gateway}",
     )
     response = _to_response(txn, result.category.value)
     return JSONResponse(status_code=202, content=response.model_dump(mode="json"))

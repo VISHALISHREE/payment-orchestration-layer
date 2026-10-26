@@ -1,10 +1,12 @@
 """Pydantic request/response schemas for the payments API.
 
-`PaymentCreateRequest.gateway` is an explicit, required field naming one of
-the four mock adapters directly -- a deliberate stand-in for gateway
-selection until the real routing engine (PDF Section A3) exists. This is
-NOT the routing engine; it performs no scoring or health-awareness, it is
-just "which adapter to call," decided by the caller.
+`PaymentCreateRequest.gateway` is now OPTIONAL (Phase 4): if provided, it
+is honored exactly as before (useful for FS-xx scenario tests that target
+a specific mock gateway's behavior directly). If omitted, the real
+GatewayRouter (app/services/router.py, PDF Section A3) selects one based
+on live scoring + circuit breaker state. Both paths go through the same
+downstream code -- explicit selection is not a separate, lesser-tested
+path, just a way to skip routing for a specific test.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ class PaymentCreateRequest(BaseModel):
     amount_paise: int = Field(gt=0)
     currency: str = Field(default="INR", min_length=3, max_length=3)
     payment_method: str | None = None
-    gateway: GatewayName
+    gateway: GatewayName | None = None
 
 
 class PaymentResponse(BaseModel):

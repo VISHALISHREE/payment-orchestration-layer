@@ -29,6 +29,15 @@ def payload(merchant, **overrides):
     return body
 
 
+def payload_auto_routed(merchant, **overrides):
+    """Same as payload(), but with no `gateway` key at all -- exercises
+    the Phase 4 auto-routing path instead of explicit selection.
+    """
+    body = payload(merchant, **overrides)
+    body.pop("gateway", None)
+    return body
+
+
 def headers(idempotency_key=None, mock_response=None, mock_delay_ms=None, mock_gateway_down=None):
     h = {"Idempotency-Key": idempotency_key or ("idem-" + uuid.uuid4().hex)}
     if mock_response is not None:
@@ -265,3 +274,127 @@ def test_non_positive_amount_is_422(client, merchant):
 
     resp2 = client.post("/api/v1/payments", json=payload(merchant, amount_paise=-500), headers=headers())
     assert resp2.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 4: auto-routing (no `gateway` field) and no-available-gateway
+# ---------------------------------------------------------------------------
+
+
+def test_omitting_gateway_auto_routes_to_upi(client, db_session, merchant):
+    # No payment_method specified -> the router scores all four seeded
+    # gateways unrestricted, and UPI wins decisively (see
+    # tests/test_router.py for the independently-computed derivation).
+    resp = client.post(
+        "/api/v1/payments", json=payload_auto_routed(merchant), headers=headers(mock_response="success")
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["gateway"] == "upi"
+    assert body["state"] == "AUTHORISED"
+
+    from app.models.gateway_route import GatewayRoute
+
+    routes = db_session.execute(
+        select(GatewayRoute).where(GatewayRoute.transaction_id == uuid.UUID(body["id"]))
+    ).scalars().all()
+    assert len(routes) == 4  # all four candidates recorded, not just the winner
+    assert sum(1 for r in routes if r.selected) == 1
+
+
+def test_auto_routing_respects_payment_method_fit(client, merchant):
+    resp = client.post(
+        "/api/v1/payments",
+        json=payload_auto_routed(merchant, payment_method="card"),
+        headers=headers(mock_response="success"),
+    )
+    assert resp.status_code == 201
+    # UPI doesn't support "card" -- razorpay wins among the other three
+    # (see tests/test_router.py for the independently-computed derivation).
+    assert resp.json()["gateway"] == "razorpay"
+
+
+def test_no_available_gateway_returns_503_and_key_is_retryable(client, db_session, merchant):
+    from app.models.gateway_config import GatewayConfig
+
+    for name in ["razorpay", "stripe", "payu", "upi"]:
+        db_session.get(GatewayConfig, name).enabled = False
+    db_session.flush()
+
+    key = "idem-" + uuid.uuid4().hex
+    body = payload_auto_routed(merchant)  # same body reused for both calls -- same idempotency hash
+    resp = client.post("/api/v1/payments", json=body, headers=headers(key, "success"))
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "NO_AVAILABLE_GATEWAY"
+
+    # Unlike a timeout/ambiguous outcome, WE know for certain nothing was
+    # attempted -- the key must be retryable (FAILED, reclaimable), not
+    # stuck PROCESSING forever.
+    idem_row = db_session.get(IdempotencyKey, {"merchant_id": merchant.id, "key": key})
+    assert idem_row.status == "FAILED"
+
+    # Re-enable one gateway and confirm the SAME key can now succeed.
+    db_session.get(GatewayConfig, "upi").enabled = True
+    db_session.flush()
+    retry = client.post("/api/v1/payments", json=body, headers=headers(key, "success"))
+    assert retry.status_code == 201
+    assert retry.json()["gateway"] == "upi"
+
+
+def test_open_circuit_excludes_gateway_from_auto_routing(client, db_session, merchant):
+    from app.services.circuit_breaker import CircuitBreakerService
+
+    cb = CircuitBreakerService()
+    for _ in range(5):  # default failure threshold
+        cb.record_failure(db_session, "upi")
+
+    resp = client.post(
+        "/api/v1/payments",
+        json=payload_auto_routed(merchant, payment_method="upi"),
+        headers=headers(mock_response="success"),
+    )
+    # UPI is the only gateway supporting "upi" and its circuit is now OPEN.
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "NO_AVAILABLE_GATEWAY"
+
+
+def test_ambiguous_outcome_does_not_open_the_circuit_from_a_single_timeout(client, db_session, merchant):
+    # A single timeout must count as ONE additional operational failure
+    # signal, never as evidence this specific payment failed, and must
+    # not by itself trip a breaker whose threshold is 5. UPI's seeded
+    # baseline already carries 1 failure (see the seed migration's
+    # module docstring), so one more call makes 2 -- still well below
+    # threshold, and specifically NOT the 1330 the old, buggy raw
+    # historical total would have produced.
+    from app.services.circuit_breaker import CircuitBreakerService
+
+    baseline = CircuitBreakerService().get_state(db_session, "upi").consecutive_failures
+
+    resp = client.post(
+        "/api/v1/payments",
+        json=payload_auto_routed(merchant, payment_method="upi"),
+        headers=headers(mock_response="timeout"),
+    )
+    assert resp.status_code == 202
+
+    from app.services.circuit_breaker import CLOSED
+
+    state = CircuitBreakerService().get_state(db_session, "upi")
+    assert state.state == CLOSED
+    assert state.consecutive_failures == baseline + 1
+
+
+def test_confirmed_decline_does_not_count_against_circuit_health(client, db_session, merchant):
+    # A clean decline means the gateway answered perfectly correctly --
+    # it must never count toward the circuit breaker's failure streak.
+    client.post(
+        "/api/v1/payments",
+        json=payload_auto_routed(merchant, payment_method="upi"),
+        headers=headers(mock_response="decline"),
+    )
+
+    from app.services.circuit_breaker import CLOSED, CircuitBreakerService
+
+    state = CircuitBreakerService().get_state(db_session, "upi")
+    assert state.state == CLOSED
+    assert state.consecutive_failures == 0
