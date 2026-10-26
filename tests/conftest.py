@@ -20,9 +20,11 @@ clearly-labeled data behind.
 import uuid
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.db.session import engine
+from app.db.session import engine, get_db
+from app.main import app
 from app.models.merchant import Merchant
 from app.models.transaction import Transaction
 
@@ -77,3 +79,25 @@ def make_transaction(db_session, merchant):
         return txn
 
     return _make
+
+
+@pytest.fixture
+def client(db_session):
+    """A TestClient whose requests run inside THIS test's own
+    rollback-per-test savepoint (see module docstring), via FastAPI's
+    dependency_overrides -- not a separate, really-committed connection.
+    Without this override, a request's app.db.session.get_db() would open
+    a brand new connection that can't see this test's uncommitted
+    `merchant`/`make_transaction` fixture rows at all (Postgres
+    transaction isolation), making API tests impossible to write safely
+    against real fixture data.
+    """
+
+    def _override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
