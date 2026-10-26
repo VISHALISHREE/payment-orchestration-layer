@@ -2,12 +2,14 @@ from fastapi import FastAPI, Request
 
 from app.api.payment_operations import router as payment_operations_router
 from app.api.payments import router as payments_router
+from app.api.webhooks import router as webhooks_router
 from app.core.errors import error_response
 from app.core.exceptions import InvalidStateTransitionException, TransactionNotFoundError
 
 app = FastAPI(title="Payment Orchestration Layer")
 app.include_router(payments_router)
 app.include_router(payment_operations_router)
+app.include_router(webhooks_router)
 
 
 @app.get("/health")
