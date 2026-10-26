@@ -175,6 +175,10 @@ class PaymentGatewayAdapter(Protocol):
         self, gateway_reference: str | None, amount_paise: int, mock: MockControl = MockControl()
     ) -> GatewayResult: ...
 
+    def void(
+        self, gateway_reference: str | None, mock: MockControl = MockControl()
+    ) -> GatewayResult: ...
+
     def check_status(
         self,
         gateway_reference: str | None,

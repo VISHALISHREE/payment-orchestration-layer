@@ -39,6 +39,9 @@ class RazorpayMockAdapter(BaseMockGatewayAdapter):
             mock, amount_paise, success_status="refunded", existing_reference=gateway_reference
         )
 
+    def void(self, gateway_reference: str | None, mock: MockControl = MockControl()) -> GatewayResult:
+        return self._simulate(mock, None, success_status="voided", existing_reference=gateway_reference)
+
     def check_status(
         self,
         gateway_reference: str | None,

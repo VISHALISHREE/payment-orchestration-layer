@@ -33,13 +33,53 @@ class PaymentResponse(BaseModel):
     id: uuid.UUID
     merchant_order_id: str
     amount_paise: int
+    captured_amount_paise: int | None = None
     currency: str
     state: str
     gateway: str | None
     gateway_reference: str | None
-    outcome_category: str
+    # None for a plain GET (no gateway call just happened); populated by
+    # every endpoint that just made one (create/capture/void/refund).
+    outcome_category: str | None = None
     created_at: datetime.datetime
     updated_at: datetime.datetime
+
+
+class CaptureRequest(BaseModel):
+    # None = capture the full remaining authorized amount.
+    amount_paise: int | None = Field(default=None, gt=0)
+
+
+class VoidRequest(BaseModel):
+    reason: str | None = None
+
+
+class RefundRequest(BaseModel):
+    # None = refund the full captured amount.
+    amount_paise: int | None = Field(default=None, gt=0)
+    reason: str | None = None
+
+
+class RefundResponse(BaseModel):
+    id: uuid.UUID
+    transaction_id: uuid.UUID
+    amount_paise: int
+    state: str
+    reason: str | None
+    gateway_refund_id: str | None
+    outcome_category: str | None = None
+    created_at: datetime.datetime
+    updated_at: datetime.datetime
+
+
+class TimelineEntryResponse(BaseModel):
+    id: uuid.UUID
+    from_state: str | None
+    to_state: str
+    event: str
+    gateway_reference: str | None
+    created_at: datetime.datetime
+    created_by: str | None
 
 
 class ErrorDetail(BaseModel):

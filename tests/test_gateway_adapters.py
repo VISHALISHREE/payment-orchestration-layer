@@ -234,3 +234,43 @@ def test_upi_mandate_expiry_also_detectable_via_check_status():
     assert result.category == OutcomeCategory.CONFIRMED_FAILURE
     assert result.retry_safety == RetrySafety.NOT_SAFE_OR_UNVERIFIED
     assert result.gateway_reference == ref
+
+
+# ---------------------------------------------------------------------------
+# 10. void() -- Phase 5 addition
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "adapter", [RazorpayMockAdapter(), StripeMockAdapter(), PayUMockAdapter()], ids=lambda a: a.name
+)
+def test_void_success_and_decline_for_three_phase_gateways(adapter):
+    ref = "mock-ref-for-void"
+    success = adapter.void(ref, MockControl(response="success"))
+    assert success.category == OutcomeCategory.CONFIRMED_SUCCESS
+    assert success.gateway_reference == ref
+
+    decline = adapter.void(ref, MockControl(response="decline"))
+    assert decline.category == OutcomeCategory.CONFIRMED_FAILURE
+
+
+@pytest.mark.parametrize(
+    "adapter", [RazorpayMockAdapter(), StripeMockAdapter(), PayUMockAdapter()], ids=lambda a: a.name
+)
+def test_void_ambiguous_outcomes_are_never_confirmed(adapter):
+    result = adapter.void("mock-ref", MockControl(response="timeout"))
+    assert result.category == OutcomeCategory.PENDING_OR_PROCESSING
+
+
+def test_upi_void_always_reports_a_confirmed_unsupported_failure_regardless_of_mock():
+    adapter = UPIMockAdapter()
+    ref = "mock-upi-ref"
+    # Even a "success" mock instruction must not fabricate void support
+    # UPI doesn't have -- this is a hard capability gap, not a simulated
+    # transient condition.
+    for mock_response in ["success", "decline", "timeout", None]:
+        result = adapter.void(ref, MockControl(response=mock_response))
+        assert result.category == OutcomeCategory.CONFIRMED_FAILURE
+        assert result.retry_safety == RetrySafety.NOT_SAFE_OR_UNVERIFIED
+        assert result.raw_provider_status == "void_not_supported_upi_is_single_phase"
+        assert result.gateway_reference == ref

@@ -99,11 +99,12 @@ def _business_request_data(body: PaymentCreateRequest) -> dict[str, Any]:
     }
 
 
-def _to_response(txn: Transaction, outcome_category: str) -> PaymentResponse:
+def _to_response(txn: Transaction, outcome_category: str | None) -> PaymentResponse:
     return PaymentResponse(
         id=txn.id,
         merchant_order_id=txn.merchant_order_id,
         amount_paise=txn.amount_paise,
+        captured_amount_paise=txn.captured_amount_paise,
         currency=txn.currency,
         state=txn.state,
         gateway=txn.gateway,

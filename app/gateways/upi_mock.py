@@ -91,6 +91,28 @@ class UPIMockAdapter(BaseMockGatewayAdapter):
             mock, amount_paise, success_status="refunded", existing_reference=gateway_reference
         )
 
+    def void(self, gateway_reference: str | None, mock: MockControl = MockControl()) -> GatewayResult:
+        # UPI has no authorization hold to release -- authorize() already
+        # performs an instant, final debit (see module docstring and PDF
+        # Section A1.3: "Auth + Capture: N/A (instant)"). Voiding money
+        # that has already moved is a refund, not a void. Rather than
+        # inventing void support UPI doesn't have, this always reports a
+        # clean, confirmed "not supported" -- deliberately ignoring `mock`
+        # entirely, since there is no real capability here for a test
+        # header to simulate succeeding.
+        return GatewayResult(
+            category=OutcomeCategory.CONFIRMED_FAILURE,
+            retry_safety=RetrySafety.NOT_SAFE_OR_UNVERIFIED,
+            raw_provider_status="void_not_supported_upi_is_single_phase",
+            gateway_reference=gateway_reference,
+            amount_paise=None,
+            detail=(
+                "UPI has no authorization-hold concept to void -- "
+                "authorize() already performs a final debit. Use refund() "
+                "instead to return funds for a UPI transaction."
+            ),
+        )
+
     def check_status(
         self,
         gateway_reference: str | None,

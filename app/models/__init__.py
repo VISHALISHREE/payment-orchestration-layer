@@ -4,6 +4,7 @@ from app.models.gateway_health_metrics import GatewayHealthMetric
 from app.models.gateway_route import GatewayRoute
 from app.models.idempotency_key import IdempotencyKey
 from app.models.merchant import Merchant
+from app.models.refund import Refund
 from app.models.routing_config import RoutingConfig
 from app.models.transaction import Transaction
 from app.models.transaction_state_log import TransactionStateLog
@@ -15,6 +16,7 @@ __all__ = [
     "GatewayRoute",
     "IdempotencyKey",
     "Merchant",
+    "Refund",
     "RoutingConfig",
     "Transaction",
     "TransactionStateLog",
