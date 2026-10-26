@@ -10,9 +10,11 @@ adapters together, against the real database, while leaving zero residue.
 import uuid
 
 import pytest
+from sqlalchemy import select
 
 from app.models.idempotency_key import IdempotencyKey
 from app.models.transaction import Transaction
+from app.models.transaction_state_log import TransactionStateLog
 
 
 def payload(merchant, **overrides):
@@ -123,6 +125,16 @@ def test_ambiguous_outcomes_return_202_and_leave_everything_unresolved(
 
     idem_row = db_session.get(IdempotencyKey, {"merchant_id": merchant.id, "key": key})
     assert idem_row.status == "PROCESSING"  # critically: NOT FAILED, NOT COMPLETED
+
+    # Phase 3: the attempt is still traceable in the audit trail, even
+    # though nothing transitioned.
+    logs = db_session.execute(
+        select(TransactionStateLog).where(TransactionStateLog.transaction_id == txn.id)
+    ).scalars().all()
+    non_transition_logs = [log for log in logs if log.event.startswith("GATEWAY_OUTCOME_")]
+    assert len(non_transition_logs) == 1
+    assert non_transition_logs[0].from_state == "AUTH_INITIATED"
+    assert non_transition_logs[0].to_state == "AUTH_INITIATED"
 
 
 def test_gateway_down_returns_202_pending(client, db_session, merchant):

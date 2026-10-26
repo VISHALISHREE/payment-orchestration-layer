@@ -72,6 +72,16 @@ def _valid_events_from(state: str) -> list[str]:
     return sorted(event for (from_state, event) in TRANSITIONS if from_state == state)
 
 
+# Event names reserved by the state machine itself -- a caller of
+# log_non_transition_event() must not reuse one of these, so that reading
+# the audit trail later can tell "a real transition happened" (event is one
+# of these) apart from "nothing changed, this is informational" (event is
+# anything else) without ambiguity.
+_RESERVED_EVENT_NAMES: frozenset[str] = frozenset({event for (_, event) in TRANSITIONS}) | {
+    "REJECTED_TRANSITION"
+}
+
+
 class TransactionStateMachine:
     """Validates and applies transaction state transitions.
 
@@ -151,6 +161,71 @@ class TransactionStateMachine:
             transaction_id=transaction_id,
             from_state=from_state,
             to_state=to_state,
+            event=event,
+            gateway_reference=gateway_reference,
+            gateway_response=gateway_response,
+            event_metadata=metadata,
+            created_by=created_by,
+        )
+        session.add(log)
+        session.commit()
+        return txn
+
+    def log_non_transition_event(
+        self,
+        session: Session,
+        transaction_id: uuid.UUID,
+        event: str,
+        *,
+        gateway_reference: str | None = None,
+        gateway_response: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        created_by: str = "system",
+    ) -> Transaction:
+        """Record an event that does NOT change the transaction's state --
+        e.g. a gateway call that returned a pending/ambiguous/unrecognized
+        outcome (docs/payment-outcome-design-proposal.md Sections 1.3-1.5).
+        Those outcomes must never fire a state transition (doing so would
+        risk the exact "treat an unknown outcome as a confirmed one"
+        mistake this whole project exists to prevent), but leaving them
+        completely unlogged was a real audit-coverage gap: before this
+        method, there was no way to record "we called the gateway and
+        learned nothing confirmed" at all.
+
+        Writes a transaction_state_log row with from_state == to_state ==
+        the transaction's CURRENT state, read fresh under the same
+        SELECT ... FOR UPDATE lock transition() uses -- never supplied by
+        the caller -- so the row always accurately reflects reality even
+        if the caller's own view of the state is stale. Does NOT touch
+        TRANSITIONS, does NOT change txn.state or txn.version, and is not
+        a bypass of transition validation: nothing about the transaction
+        changes except that one more row now exists in its audit trail.
+
+        `event` must not collide with a real transition event name or the
+        reserved "REJECTED_TRANSITION" sentinel -- raises ValueError if it
+        does, so that reading the audit trail later can tell "a real
+        transition happened" apart from "purely informational" without
+        ambiguity.
+
+        Raises TransactionNotFoundError if transaction_id doesn't exist.
+        """
+        if event in _RESERVED_EVENT_NAMES:
+            raise ValueError(
+                f"'{event}' is a reserved transition/rejection event name; "
+                "log_non_transition_event() is only for events that are "
+                "not state transitions. Use transition() instead."
+            )
+
+        txn = session.execute(
+            select(Transaction).where(Transaction.id == transaction_id).with_for_update()
+        ).scalar_one_or_none()
+        if txn is None:
+            raise TransactionNotFoundError(transaction_id)
+
+        log = TransactionStateLog(
+            transaction_id=transaction_id,
+            from_state=txn.state,
+            to_state=txn.state,
             event=event,
             gateway_reference=gateway_reference,
             gateway_response=gateway_response,

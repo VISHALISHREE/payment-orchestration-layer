@@ -207,7 +207,16 @@ def create_payment(
 
     # PENDING_OR_PROCESSING / AMBIGUOUS_OR_UNKNOWN / UNRECOGNIZED_PROVIDER_RESPONSE:
     # no state transition, no idempotency resolution. Transaction stays
-    # AUTH_INITIATED; idempotency key stays PROCESSING.
-    db.refresh(txn)
+    # AUTH_INITIATED; idempotency key stays PROCESSING. Still recorded in
+    # the audit trail (Phase 3) as a non-transitioning event, so "we
+    # called the gateway and learned nothing confirmed" is traceable too.
+    txn = state_machine.log_non_transition_event(
+        db,
+        txn.id,
+        f"GATEWAY_OUTCOME_{result.category.value.upper()}",
+        gateway_reference=result.gateway_reference,
+        gateway_response=gateway_response_log,
+        created_by=f"gateway:{body.gateway}",
+    )
     response = _to_response(txn, result.category.value)
     return JSONResponse(status_code=202, content=response.model_dump(mode="json"))

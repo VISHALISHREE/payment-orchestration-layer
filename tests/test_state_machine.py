@@ -17,7 +17,7 @@ from app.db.session import engine
 from app.models.merchant import Merchant
 from app.models.transaction import Transaction
 from app.models.transaction_state_log import TransactionStateLog
-from app.services.state_machine import TRANSITIONS, TransactionStateMachine
+from app.services.state_machine import TRANSITIONS, TransactionStateMachine, _RESERVED_EVENT_NAMES
 
 sm = TransactionStateMachine()
 
@@ -401,3 +401,120 @@ def test_concurrent_transition_attempts_only_one_succeeds():
         assert len(logs) == 2  # one success + one REJECTED_TRANSITION, no corruption
     finally:
         verify_session.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. log_non_transition_event() -- Phase 3 audit-coverage addition
+# ---------------------------------------------------------------------------
+
+
+def test_log_non_transition_event_writes_a_row_with_unchanged_state(db_session, make_transaction):
+    txn = make_transaction(state="AUTH_INITIATED")
+
+    result = sm.log_non_transition_event(
+        db_session,
+        txn.id,
+        "GATEWAY_OUTCOME_PENDING_OR_PROCESSING",
+        gateway_reference=None,
+        gateway_response={"category": "pending_or_processing", "raw_provider_status": "no_response_timeout"},
+        metadata={"note": "simulated timeout"},
+        created_by="test",
+    )
+
+    # The transaction itself is provably untouched.
+    assert result.state == "AUTH_INITIATED"
+    assert result.version == 1  # never bumped -- this is not a transition
+
+    log = db_session.execute(
+        select(TransactionStateLog).where(TransactionStateLog.transaction_id == txn.id)
+    ).scalar_one()
+    assert log.from_state == "AUTH_INITIATED"
+    assert log.to_state == "AUTH_INITIATED"  # from_state == to_state, by construction
+    assert log.event == "GATEWAY_OUTCOME_PENDING_OR_PROCESSING"
+    assert log.gateway_response == {
+        "category": "pending_or_processing",
+        "raw_provider_status": "no_response_timeout",
+    }
+    assert log.event_metadata == {"note": "simulated timeout"}
+    assert log.created_by == "test"
+
+
+def test_log_non_transition_event_reads_current_state_fresh_not_from_caller(db_session, make_transaction):
+    # Even if the caller's own in-memory view of the transaction were
+    # stale, the logged from_state/to_state must reflect the transaction's
+    # actual current DB state -- proven here by transitioning it first and
+    # confirming the log reflects the state AFTER that transition.
+    txn = make_transaction(state="CREATED")
+    sm.transition(db_session, txn.id, "ROUTE_SELECTED", created_by="test")
+
+    sm.log_non_transition_event(db_session, txn.id, "SOME_INFORMATIONAL_EVENT", created_by="test")
+
+    logs = (
+        db_session.execute(
+            select(TransactionStateLog)
+            .where(TransactionStateLog.transaction_id == txn.id)
+            .order_by(TransactionStateLog.created_at)
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 2
+    assert logs[1].event == "SOME_INFORMATIONAL_EVENT"
+    assert logs[1].from_state == "ROUTE_SELECTED"
+    assert logs[1].to_state == "ROUTE_SELECTED"
+
+
+@pytest.mark.parametrize("reserved_event", sorted(_RESERVED_EVENT_NAMES)[:5] + ["REJECTED_TRANSITION"])
+def test_log_non_transition_event_rejects_reserved_event_names(db_session, make_transaction, reserved_event):
+    txn = make_transaction(state="CREATED")
+    with pytest.raises(ValueError, match="reserved transition"):
+        sm.log_non_transition_event(db_session, txn.id, reserved_event, created_by="test")
+
+    # Nothing was written -- the rejection happens before any DB access.
+    count = db_session.execute(
+        select(TransactionStateLog).where(TransactionStateLog.transaction_id == txn.id)
+    ).scalars().all()
+    assert count == []
+
+
+def test_log_non_transition_event_with_nonexistent_transaction_raises_clean_error(db_session):
+    bogus_id = uuid.uuid4()
+    with pytest.raises(TransactionNotFoundError) as exc_info:
+        sm.log_non_transition_event(db_session, bogus_id, "SOME_EVENT", created_by="test")
+    assert exc_info.value.transaction_id == bogus_id
+
+
+def test_log_non_transition_event_rows_are_also_immutable(db_session, make_transaction):
+    # Direct proof that the Phase 3 code path writes through the same
+    # append-only table/trigger as transition() -- not a separate,
+    # unprotected insert path.
+    txn = make_transaction(state="CREATED")
+    sm.log_non_transition_event(db_session, txn.id, "SOME_EVENT", created_by="test")
+
+    log = db_session.execute(
+        select(TransactionStateLog).where(TransactionStateLog.transaction_id == txn.id)
+    ).scalar_one()
+
+    from sqlalchemy.exc import ProgrammingError
+
+    with pytest.raises(ProgrammingError, match="append-only"):
+        db_session.execute(
+            TransactionStateLog.__table__.update().where(TransactionStateLog.id == log.id).values(event="TAMPERED")
+        )
+        db_session.flush()
+
+
+def test_log_non_transition_event_does_not_interfere_with_valid_events_from(db_session, make_transaction):
+    # Calling the new method must not corrupt the pure (state, event) ->
+    # state lookup used by transition()/valid_events_from() elsewhere.
+    txn = make_transaction(state="AUTH_INITIATED")
+    sm.log_non_transition_event(db_session, txn.id, "GATEWAY_OUTCOME_AMBIGUOUS_OR_UNKNOWN", created_by="test")
+
+    assert TransactionStateMachine.valid_events_from("AUTH_INITIATED") == sorted(
+        {event for (fs, event) in TRANSITIONS if fs == "AUTH_INITIATED"}
+    )
+
+    # A real transition still works correctly afterward.
+    result = sm.transition(db_session, txn.id, "AUTHORISED", created_by="test")
+    assert result.state == "AUTHORISED"
+    assert result.version == 2
