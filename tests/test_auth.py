@@ -96,6 +96,18 @@ def test_merchant_cannot_capture_another_merchants_transaction(client, db_sessio
     assert resp.json()["error"]["code"] == "TRANSACTION_NOT_FOUND"
 
 
+def test_reconciliation_trigger_requires_auth(client):
+    resp = client.post("/api/v1/reconciliation/trigger", headers={"Authorization": ""})
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_gateway_and_routing_config_endpoints_require_auth(client):
+    assert client.get("/api/v1/gateways", headers={"Authorization": ""}).status_code == 401
+    assert client.get("/api/v1/routing/config", headers={"Authorization": ""}).status_code == 401
+    assert client.get("/api/v1/analytics/volume", headers={"Authorization": ""}).status_code == 401
+
+
 def test_get_payment_by_merchant_order_id_is_merchant_scoped(client, db_session, merchant):
     body = payload(merchant)
     created = client.post("/api/v1/payments", json=body, headers=headers(mock_response="success"))

@@ -22,9 +22,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.auth import get_current_merchant
 from app.core.errors import error_response
 from app.db.session import get_db
 from app.gateways.base import MockControl
+from app.models.merchant import Merchant
 from app.models.reconciliation_log import ReconciliationLog
 from app.services.reconciliation import ReconciliationEngine
 
@@ -36,6 +38,7 @@ reconciliation_engine = ReconciliationEngine()
 @router.post("/trigger")
 def trigger_reconciliation(
     db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
     mock_gateway_down: bool = Header(False, alias="X-Mock-Gateway-Down"),
@@ -56,7 +59,11 @@ def trigger_reconciliation(
 
 
 @router.get("/reports/{run_id}")
-def get_reconciliation_report(run_id: uuid.UUID, db: Session = Depends(get_db)) -> JSONResponse:
+def get_reconciliation_report(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
+) -> JSONResponse:
     rows = (
         db.execute(
             select(ReconciliationLog)

@@ -43,6 +43,7 @@ from sqlalchemy.orm import Session
 from app.core.config import WEBHOOK_SECRETS
 from app.core.errors import error_response
 from app.core.exceptions import InvalidStateTransitionException
+from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
 from app.models.processed_webhook_event import ProcessedWebhookEvent
 from app.models.transaction import Transaction
@@ -150,7 +151,9 @@ async def _handle_webhook(gateway: str, request: Request, db: Session) -> JSONRe
         txn = state_machine.transition(
             db, txn.id, event,
             gateway_reference=payload.gateway_reference,
-            gateway_response={"source": "webhook", "gateway": gateway, "event_type": payload.event_type},
+            gateway_response=redact_gateway_response(
+                {"source": "webhook", "gateway": gateway, "event_type": payload.event_type}
+            ),
             created_by=f"webhook:{gateway}",
         )
     except InvalidStateTransitionException:
