@@ -1,0 +1,125 @@
+# Changelog
+
+Payment Orchestration Layer with Multi-Gateway Failover (PDF 493556A, ZeTheta
+internship project). PDF Day 15 deliverable: "Write a CHANGELOG.md
+summarising what was built." Entries below are grouped by project phase, not
+strictly one-per-commit, and summarize what each phase actually added.
+
+## Baseline (schema, state machine, idempotency, mock adapters)
+
+- Initial PostgreSQL schema via Alembic (10+ tables, PDF A6.1): `merchants`,
+  `transactions`, `transaction_state_log`, `idempotency_keys`,
+  `processed_webhook_events`, `gateway_health_metrics`, `reconciliation_log`,
+  `refunds`, `gateway_config`, `routing_config`, `gateway_routes`. All
+  financial amounts stored as `BigInteger` paise (PDF A6.2 — never `FLOAT`).
+- `TransactionStateMachine`: 21 documented states (PDF minimum 12),
+  pessimistic locking (`SELECT ... FOR UPDATE`), and an immutable audit
+  trail (`transaction_state_log`) protected by a Postgres trigger that
+  rejects `UPDATE`/`DELETE` outright (PDF A2.3's "regulatory requirement").
+- `IdempotencyService`: atomic `INSERT ... ON CONFLICT DO NOTHING`,
+  merchant-scoped composite key (`merchant_id`, `key`) — resolves PDF
+  FS-13's multi-tenant requirement, which the PDF's own A4.2 schema (a
+  single-column key) would not have supported.
+- Four mock gateway adapters (Razorpay, Stripe, PayU, UPI) behind one
+  `PaymentGatewayAdapter` protocol, with five-category outcome
+  classification (`CONFIRMED_SUCCESS`/`CONFIRMED_FAILURE`/
+  `PENDING_OR_PROCESSING`/`AMBIGUOUS_OR_UNKNOWN`/
+  `UNRECOGNIZED_PROVIDER_RESPONSE`) — see ADR-002.
+
+## Payment creation (`POST /api/v1/payments`)
+
+- Durable-before-gateway-call sequencing: `CREATED -> ROUTE_SELECTED ->
+  AUTH_INITIATED` all commit BEFORE the mock adapter is ever called, so a
+  crash mid-request can never produce "a gateway call with zero record of
+  trying."
+- Outcome-to-idempotency mapping: only `CONFIRMED_SUCCESS`/
+  `CONFIRMED_FAILURE` ever resolve the idempotency key; everything else
+  leaves it `PROCESSING` (safe-to-retry only once the ambiguity is
+  resolved, never blindly).
+
+## Audit coverage, routing engine, circuit breaker (PDF Section A3)
+
+- `log_non_transition_event()` — records non-transitioning gateway outcomes
+  (timeouts, ambiguous responses) to the audit trail without corrupting the
+  state machine's transition semantics.
+- `GatewayRouter`: the exact PDF A3.2 weighted scoring formula, weights
+  configurable in the database (not hardcoded, per A3.1).
+- `CircuitBreakerService`: CLOSED/OPEN/HALF_OPEN, thresholds configurable
+  per gateway.
+
+## Capture / void / refund / read-only payment endpoints
+
+- `GET/POST /payments/{id}` family: capture (full and partial), void,
+  refund, timeline, refund listing — same idempotency-before-validation
+  ordering and outcome-category safety rules as payment creation.
+
+## Webhook ingestion pipeline (PDF Section A5)
+
+- Signature verification for all four gateways (HMAC-SHA256 for
+  Razorpay/Stripe/UPI against the RAW request body; PayU's actual
+  salted-SHA-512 scheme, not HMAC — see
+  `app/webhooks/signatures.py`'s docstring for the distinction).
+- Atomic deduplication via `processed_webhook_events`, amount/currency
+  cross-check (the direct fix for this project's own C4 "Webhook Replay
+  Fraud" case study), graceful no-op on an already-resolved/out-of-order
+  transaction (FS-02, FS-06).
+
+## Reconciliation engine (PDF Section A5.5, FS-11)
+
+- `SELECT ... FOR UPDATE SKIP LOCKED` work-queue pattern (one row locked,
+  processed, and committed at a time — never a batch, so no single commit
+  releases locks on rows still waiting to be processed).
+- Stale-pending resolution vs. settlement-mismatch anomaly detection
+  (flagged for human review, never auto-refunded — FS-11's explicit
+  requirement).
+
+## FS-01..FS-15 scenario tests (PDF Section B2)
+
+- One explicit, named test per PDF failure scenario. Honesty notes
+  embedded directly in the docstrings of FS-01, FS-04, FS-07, and FS-14
+  state exactly which part of the PDF's literal expected behavior
+  (automatic cross-gateway failover, in-request exponential-backoff retry,
+  DB-connection-pool infrastructure) is deliberately not implemented, and
+  why — see `README.md`'s "Known limitations."
+
+## Docker Compose, README
+
+- `Dockerfile` (Python 3.12-slim), `docker-compose.yml` (Postgres
+  healthcheck + `depends_on: condition: service_healthy`, migrations run
+  at container start, not build time), comprehensive `README.md`.
+
+## Gap-remediation pass: missing endpoints, auth, PII redaction, routing/CB completeness
+
+Closes the mandatory gaps found in a follow-up audit against the PDF spec:
+
+- **Authentication & authorization** (`app/core/auth.py`, ADR-003):
+  `Authorization: Bearer <api_key>` on every merchant-facing endpoint;
+  `merchant_id` is no longer a client-supplied field. Cross-tenant access
+  to another merchant's transaction returns `404`, not `403`, so this API
+  can't be used to enumerate another merchant's transaction IDs.
+- **PII/secret redaction** (`app/core/redaction.py`): wired into every
+  call site that persists a `gateway_response`, per PDF A2.3 — closes a
+  gap that had been explicitly specified in `docs/architecture.md` early
+  in the project but deferred and never built.
+- **9 previously-missing PDF A7.1 endpoints:**
+  `GET /payments?merchant_order_id=`, `GET /gateways`,
+  `GET/PUT /gateways/{name}/config`, `GET /gateways/{name}/health`,
+  `GET /gateways/{name}/metrics`, `GET/PUT /routing/config`,
+  `GET /analytics/success-rate`, `GET /analytics/volume`,
+  `GET /api/v1/health`.
+- **Circuit breaker per-payment-method granularity** (PDF A3.3): a
+  fallback-to-aggregate read model so a payment method with no history of
+  its own is judged by the gateway's overall health, not treated as having
+  "zero evidence."
+- **Router's HALF_OPEN tie-break rule** (PDF A3.2, literal text): prefer
+  the runner-up candidate over a HALF_OPEN winner unless the score gap
+  exceeds 20%.
+- **Documentation:** `docs/routing-algorithm.md`,
+  `docs/api-specification.yaml` (OpenAPI 3.1, generated live from the
+  FastAPI app — not hand-maintained, so it can never drift out of sync),
+  `docs/adr/ADR-001` through `ADR-003`, `docs/test-coverage-report.md`,
+  this file.
+
+300+ tests passing throughout; see `docs/test-coverage-report.md` for the
+current coverage breakdown and `README.md` for the full, current list of
+known limitations.

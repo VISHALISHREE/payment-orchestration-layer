@@ -23,7 +23,8 @@ GatewayName = Literal["razorpay", "stripe", "payu", "upi"]
 class PaymentCreateRequest(BaseModel):
     # merchant_id is intentionally NOT a field here: the merchant is
     # derived from the authenticated API key (app/core/auth.py), never
-    # from client-supplied input -- see docs/adr/ADR-003-authentication.md.
+    # from client-supplied input -- see
+    # docs/adr/ADR-003-api-key-authentication.md.
     merchant_order_id: str = Field(min_length=1, max_length=255)
     amount_paise: int = Field(gt=0)
     currency: str = Field(default="INR", min_length=3, max_length=3)

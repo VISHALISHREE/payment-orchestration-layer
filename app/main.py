@@ -10,7 +10,20 @@ from app.api.webhooks import router as webhooks_router
 from app.core.errors import error_response
 from app.core.exceptions import AuthenticationError, InvalidStateTransitionException, TransactionNotFoundError
 
-app = FastAPI(title="Payment Orchestration Layer")
+app = FastAPI(
+    title="Payment Orchestration Layer",
+    version="0.1.0",
+    description=(
+        "Multi-gateway payment orchestration back-end (PDF 493556A, ZeTheta "
+        "internship project) -- intelligent gateway routing, a transaction "
+        "state machine with a full audit trail, idempotency, webhook "
+        "ingestion/deduplication, and reconciliation, across four mock "
+        "gateways (Razorpay, Stripe, PayU, UPI). All endpoints except the "
+        "four /webhooks/* receivers (which authenticate via per-gateway "
+        "signature verification instead) require `Authorization: Bearer "
+        "<api_key>`."
+    ),
+)
 app.include_router(payments_router)
 app.include_router(payment_operations_router)
 app.include_router(webhooks_router)

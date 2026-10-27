@@ -107,21 +107,47 @@ local Postgres instance.
 
 ## API usage examples
 
-All mutating endpoints require an `Idempotency-Key` header. The test
+Every endpoint below `/api/v1/` except the four `/webhooks/*` receivers
+requires `Authorization: Bearer <api_key>` (see
+`docs/adr/ADR-003-api-key-authentication.md`). There is no self-service
+account-creation endpoint — a merchant and its API key are provisioned
+directly in the database; the snippet below creates one for local testing.
+Webhooks authenticate via each gateway's own signature scheme instead (see
+further down).
+
+```bash
+# One-time: create a merchant and print a usable raw API key (SHA-256 of
+# the raw key is what's actually stored, per app/core/auth.py).
+python3 - <<'PY'
+import hashlib, uuid
+raw_key = "local-dev-" + uuid.uuid4().hex
+print("MERCHANT_API_KEY =", raw_key)
+print("INSERT SQL ->")
+print(
+    f"INSERT INTO merchants (name, api_key_hash) VALUES "
+    f"('Local dev merchant', '{hashlib.sha256(raw_key.encode()).hexdigest()}');"
+)
+PY
+# Run the printed INSERT against your database (psql, DBeaver, etc.), then:
+export MERCHANT_API_KEY="<the raw key printed above>"
+```
+
+All mutating endpoints also require an `Idempotency-Key` header. The test
 harness controls mock gateway behavior via `X-Mock-Response`
 (`success`/`decline`/`timeout`/`server-error`/`rate-limit`),
 `X-Mock-Delay-Ms`, and `X-Mock-Gateway-Down` — see PDF Section B4.3.
 
 **Create a payment** (explicit gateway, or omit `gateway` to let the router
-choose):
+choose — `merchant_id` is NOT a request field; the merchant comes from the
+Authorization header):
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/payments \
+  -H "Authorization: Bearer $MERCHANT_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
   -H "X-Mock-Response: success" \
   -d '{
-    "merchant_id": "<a real merchant UUID>",
     "merchant_order_id": "order-123",
     "amount_paise": 150000,
     "currency": "INR",
@@ -138,27 +164,46 @@ reconciliation.
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/payments/{id}/capture \
+  -H "Authorization: Bearer $MERCHANT_API_KEY" \
   -H "Idempotency-Key: $(uuidgen)" -H "X-Mock-Response: success" -d '{}'
 
 curl -X POST http://localhost:8000/api/v1/payments/{id}/void \
+  -H "Authorization: Bearer $MERCHANT_API_KEY" \
   -H "Idempotency-Key: $(uuidgen)" -H "X-Mock-Response: success" -d '{}'
 
 curl -X POST http://localhost:8000/api/v1/payments/{id}/refund \
+  -H "Authorization: Bearer $MERCHANT_API_KEY" \
   -H "Idempotency-Key: $(uuidgen)" -H "X-Mock-Response: success" \
   -d '{"amount_paise": 50000}'
 ```
 
-**Read-only:**
+**Read-only** (a transaction owned by a DIFFERENT merchant's key returns the
+same `404` as a nonexistent one — see ADR-003):
 
 ```bash
-curl http://localhost:8000/api/v1/payments/{id}
-curl http://localhost:8000/api/v1/payments/{id}/timeline
-curl http://localhost:8000/api/v1/payments/{id}/refunds
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/payments/{id}
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/payments/{id}/timeline
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/payments/{id}/refunds
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" "http://localhost:8000/api/v1/payments?merchant_order_id=order-123"
 ```
 
-**Webhooks** (each gateway's mock signature scheme — see
-`app/webhooks/signatures.py` — must be computed over the raw request body;
-test-only secrets live in `.env`/`app/core/config.py`):
+**Gateways, routing, analytics** (platform-wide, any valid API key — see
+"Known limitations" below for why there's no separate admin credential):
+
+```bash
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/gateways
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/gateways/razorpay/health
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/gateways/razorpay/metrics
+curl -X PUT -H "Authorization: Bearer $MERCHANT_API_KEY" -H "Content-Type: application/json" \
+  http://localhost:8000/api/v1/gateways/payu/config -d '{"enabled": false}'
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/routing/config
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/analytics/success-rate
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" http://localhost:8000/api/v1/analytics/volume
+```
+
+**Webhooks** (no `Authorization` header — each gateway's mock signature
+scheme, see `app/webhooks/signatures.py`, must be computed over the raw
+request body; test-only secrets live in `.env`/`app/core/config.py`):
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/webhooks/razorpay \
@@ -170,8 +215,10 @@ curl -X POST http://localhost:8000/api/v1/webhooks/razorpay \
 **Reconciliation:**
 
 ```bash
-curl -X POST http://localhost:8000/api/v1/reconciliation/trigger -H "X-Mock-Response: success"
-curl http://localhost:8000/api/v1/reconciliation/reports/{run_id}
+curl -X POST -H "Authorization: Bearer $MERCHANT_API_KEY" \
+  http://localhost:8000/api/v1/reconciliation/trigger -H "X-Mock-Response: success"
+curl -H "Authorization: Bearer $MERCHANT_API_KEY" \
+  http://localhost:8000/api/v1/reconciliation/reports/{run_id}
 ```
 
 ## Architecture
@@ -284,18 +331,40 @@ Documented honestly rather than silently omitted — see
   `docs/state-machine.md` since before this phase of work) — a second
   refund attempt is correctly rejected (`409`) rather than silently
   bypassing the state machine.
-- **No authentication/API-key middleware** — `merchant_id` is currently
-  accepted directly in request bodies. PDF Section A7's API-key auth
-  layer was not built in the time available.
 - **No real gateway integrations** — by design; all four gateways are
   mocks, as the PDF requires for grading (Section B4.3).
+- **No admin/merchant role distinction** — `Authorization: Bearer <api_key>`
+  is required and merchant-scoped for transaction data (see
+  `docs/adr/ADR-003-api-key-authentication.md`), but gateway config,
+  routing config, and reconciliation-trigger endpoints accept ANY valid
+  merchant key, with no separate admin credential. Flagged, not silently
+  assumed away.
+- **No merchant self-service onboarding** — merchants and their
+  `api_key_hash` are provisioned directly in the database; there is no
+  "create account / rotate key" endpoint.
+- **No rate limiting** (PDF A8.4) or **distributed tracing / `trace_id`
+  propagation** (PDF A8.5) — not implemented.
+- **Performance benchmarks (PDF Section B3)** — not run against this
+  codebase; no k6/Artillery load test has been executed in this
+  environment.
+- **`docker-compose up` has not been verified end-to-end** in this sandbox
+  (Docker daemon unreachable here) — `docker compose config` confirms the
+  file resolves correctly; see "Quick start (Docker)" above for the exact
+  commands to verify on a machine with Docker running.
+- **`docs/api-specification.yaml` is OpenAPI 3.1.0**, not literally 3.0.x —
+  generated directly from the running FastAPI app (`app.openapi()`), which
+  defaults to 3.1 in the FastAPI/Pydantic-v2 versions this project uses.
+  Functionally equivalent documentation (request/response schemas, error
+  codes, examples via the live Swagger UI at `/docs`); flagged since the
+  PDF's wording specifically says "3.0."
 
 ## Project structure
 
 ```
 app/
-  api/              payments, payment_operations, webhooks, reconciliation routes
-  core/             config, errors, exceptions
+  api/              payments, payment_operations, webhooks, reconciliation,
+                     gateways, routing, analytics routes
+  core/             config, errors, exceptions, auth, PII redaction
   db/               session management
   gateways/         PaymentGatewayAdapter interface + 4 mock adapters
   models/           SQLAlchemy ORM models (one per table)
@@ -304,7 +373,10 @@ app/
   webhooks/         signature verification
 migrations/         Alembic migrations (schema, audit trigger, config seed)
 tests/              pytest suite, including tests/test_fs_scenarios.py (FS-01..FS-15)
-docs/               architecture, state machine, schema, outcome-handling design docs
+docs/               architecture, state machine, schema, outcome-handling,
+                     routing-algorithm, test-coverage-report design docs
+docs/adr/           ADR-001..003 (language choice, mock gateway approach,
+                     API-key authentication)
 ```
 
 ## Submission notes

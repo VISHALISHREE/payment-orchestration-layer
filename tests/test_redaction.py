@@ -89,6 +89,16 @@ def test_non_sensitive_fields_pass_through_unchanged():
     assert out == {"category": "confirmed_success", "raw_provider_status": "captured", "amount_paise": 10000}
 
 
+def test_card_number_too_short_to_show_last_four_is_fully_redacted():
+    out = redact_gateway_response({"card_number": "12"})
+    assert out["card_number"] == "[REDACTED]"
+
+
+def test_vpa_without_at_sign_is_fully_redacted():
+    out = redact_gateway_response({"vpa": "not-a-valid-vpa"})
+    assert out["vpa"] == "[REDACTED]"
+
+
 def test_deeply_nested_mixed_structure_fully_redacted():
     payload = {
         "event": "payment.captured",

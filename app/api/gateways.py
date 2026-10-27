@@ -5,13 +5,13 @@ GET /gateways/{name}/metrics, PUT /gateways/{name}/config).
 All four require a valid API key (any authenticated merchant) -- these are
 platform-wide operational endpoints, not merchant-owned resources, so
 there is no per-merchant ownership check here the way there is for
-transactions in app/api/payment_operations.py. See docs/architecture.md
-Section 9 ("Known limitation: no admin role") for the honest limitation
-this implies: this project has no separate admin/merchant role
-distinction, so any valid merchant API key can read gateway health and
-change gateway/routing configuration. Restricting these to a distinct
-"admin" credential would require a role system this project doesn't have
--- flagged rather than silently assumed away.
+transactions in app/api/payment_operations.py. See
+docs/adr/ADR-003-api-key-authentication.md's "Known limitations" section
+for the honest limitation this implies: this project has no separate
+admin/merchant role distinction, so any valid merchant API key can read
+gateway health and change gateway/routing configuration. Restricting
+these to a distinct "admin" credential would require a role system this
+project doesn't have -- flagged rather than silently assumed away.
 """
 
 from __future__ import annotations

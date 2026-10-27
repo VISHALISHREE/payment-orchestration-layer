@@ -1,0 +1,1070 @@
+openapi: 3.1.0
+info:
+  title: Payment Orchestration Layer
+  description: 'Multi-gateway payment orchestration back-end (PDF 493556A, ZeTheta
+    internship project) -- intelligent gateway routing, a transaction state machine
+    with a full audit trail, idempotency, webhook ingestion/deduplication, and reconciliation,
+    across four mock gateways (Razorpay, Stripe, PayU, UPI). All endpoints except
+    the four /webhooks/* receivers (which authenticate via per-gateway signature verification
+    instead) require `Authorization: Bearer <api_key>`.'
+  version: 0.1.0
+paths:
+  /api/v1/payments:
+    post:
+      tags:
+      - payments
+      summary: Create Payment
+      operationId: create_payment_api_v1_payments_post
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          title: Idempotency-Key
+      - name: X-Mock-Response
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Mock-Response
+      - name: X-Mock-Delay-Ms
+        in: header
+        required: false
+        schema:
+          type: integer
+          default: 0
+          title: X-Mock-Delay-Ms
+      - name: X-Mock-Gateway-Down
+        in: header
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: X-Mock-Gateway-Down
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentCreateRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    get:
+      tags:
+      - payments
+      summary: Find Payment By Merchant Order Id
+      description: 'GET /api/v1/payments?merchant_order_id={id} -- PDF A7.1 item 3.
+
+        Scoped to the authenticated merchant: two different merchants may
+
+        reuse the same merchant_order_id (it''s merchant-chosen, not globally
+
+        unique) without colliding, matching this project''s merchant-scoped
+
+        design everywhere else (idempotency keys, FS-13).'
+      operationId: find_payment_by_merchant_order_id_api_v1_payments_get
+      parameters:
+      - name: merchant_order_id
+        in: query
+        required: true
+        schema:
+          type: string
+          title: Merchant Order Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}:
+    get:
+      tags:
+      - payments
+      summary: Get Payment
+      operationId: get_payment_api_v1_payments__payment_id__get
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}/timeline:
+    get:
+      tags:
+      - payments
+      summary: Get Payment Timeline
+      operationId: get_payment_timeline_api_v1_payments__payment_id__timeline_get
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}/refunds:
+    get:
+      tags:
+      - payments
+      summary: List Refunds
+      operationId: list_refunds_api_v1_payments__payment_id__refunds_get
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}/capture:
+    post:
+      tags:
+      - payments
+      summary: Capture Payment
+      operationId: capture_payment_api_v1_payments__payment_id__capture_post
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          title: Idempotency-Key
+      - name: X-Mock-Response
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Mock-Response
+      - name: X-Mock-Delay-Ms
+        in: header
+        required: false
+        schema:
+          type: integer
+          default: 0
+          title: X-Mock-Delay-Ms
+      - name: X-Mock-Gateway-Down
+        in: header
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: X-Mock-Gateway-Down
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}/void:
+    post:
+      tags:
+      - payments
+      summary: Void Payment
+      operationId: void_payment_api_v1_payments__payment_id__void_post
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          title: Idempotency-Key
+      - name: X-Mock-Response
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Mock-Response
+      - name: X-Mock-Delay-Ms
+        in: header
+        required: false
+        schema:
+          type: integer
+          default: 0
+          title: X-Mock-Delay-Ms
+      - name: X-Mock-Gateway-Down
+        in: header
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: X-Mock-Gateway-Down
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoidRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/payments/{payment_id}/refund:
+    post:
+      tags:
+      - payments
+      summary: Refund Payment
+      operationId: refund_payment_api_v1_payments__payment_id__refund_post
+      parameters:
+      - name: payment_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Payment Id
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          title: Idempotency-Key
+      - name: X-Mock-Response
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Mock-Response
+      - name: X-Mock-Delay-Ms
+        in: header
+        required: false
+        schema:
+          type: integer
+          default: 0
+          title: X-Mock-Delay-Ms
+      - name: X-Mock-Gateway-Down
+        in: header
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: X-Mock-Gateway-Down
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/webhooks/razorpay:
+    post:
+      tags:
+      - webhooks
+      summary: Razorpay Webhook
+      operationId: razorpay_webhook_api_v1_webhooks_razorpay_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /api/v1/webhooks/stripe:
+    post:
+      tags:
+      - webhooks
+      summary: Stripe Webhook
+      operationId: stripe_webhook_api_v1_webhooks_stripe_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /api/v1/webhooks/payu:
+    post:
+      tags:
+      - webhooks
+      summary: Payu Webhook
+      operationId: payu_webhook_api_v1_webhooks_payu_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /api/v1/webhooks/upi:
+    post:
+      tags:
+      - webhooks
+      summary: Upi Webhook
+      operationId: upi_webhook_api_v1_webhooks_upi_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /api/v1/reconciliation/trigger:
+    post:
+      tags:
+      - reconciliation
+      summary: Trigger Reconciliation
+      operationId: trigger_reconciliation_api_v1_reconciliation_trigger_post
+      parameters:
+      - name: X-Mock-Response
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: X-Mock-Response
+      - name: X-Mock-Delay-Ms
+        in: header
+        required: false
+        schema:
+          type: integer
+          default: 0
+          title: X-Mock-Delay-Ms
+      - name: X-Mock-Gateway-Down
+        in: header
+        required: false
+        schema:
+          type: boolean
+          default: false
+          title: X-Mock-Gateway-Down
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/reconciliation/reports/{run_id}:
+    get:
+      tags:
+      - reconciliation
+      summary: Get Reconciliation Report
+      operationId: get_reconciliation_report_api_v1_reconciliation_reports__run_id__get
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Run Id
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/gateways:
+    get:
+      tags:
+      - gateways
+      summary: List Gateways
+      operationId: list_gateways_api_v1_gateways_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/gateways/{name}/health:
+    get:
+      tags:
+      - gateways
+      summary: Gateway Health
+      operationId: gateway_health_api_v1_gateways__name__health_get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: payment_method
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Payment Method
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/gateways/{name}/metrics:
+    get:
+      tags:
+      - gateways
+      summary: Gateway Metrics
+      operationId: gateway_metrics_api_v1_gateways__name__metrics_get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: payment_method
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Payment Method
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/gateways/{name}/config:
+    put:
+      tags:
+      - gateways
+      summary: Update Gateway Config
+      operationId: update_gateway_config_api_v1_gateways__name__config_put
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GatewayConfigUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/routing/config:
+    get:
+      tags:
+      - routing
+      summary: Get Routing Config
+      operationId: get_routing_config_api_v1_routing_config_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+    put:
+      tags:
+      - routing
+      summary: Update Routing Config
+      operationId: update_routing_config_api_v1_routing_config_put
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoutingConfigUpdate'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/analytics/success-rate:
+    get:
+      tags:
+      - analytics
+      summary: Success Rate
+      description: 'Per-gateway success rate from each gateway''s latest (aggregate,
+
+        all-payment-method) gateway_health_metrics row -- the same
+
+        success_count/failure_count window CircuitBreakerService and
+
+        GatewayRouter already use, so this reports the exact numbers actually
+
+        driving routing decisions, not a separately-computed figure that could
+
+        drift from them.'
+      operationId: success_rate_api_v1_analytics_success_rate_get
+      parameters:
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/analytics/volume:
+    get:
+      tags:
+      - analytics
+      summary: Volume
+      description: 'Transaction volume, platform-wide, optionally bounded by
+
+        [since, until) on `transactions.created_at`. Breaks down by gateway and
+
+        by state, plus a total count -- a plain COUNT(*)/GROUP BY, not a
+
+        simulated/estimated figure.'
+      operationId: volume_api_v1_analytics_volume_get
+      parameters:
+      - name: since
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Since
+      - name: until
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Until
+      - name: authorization
+        in: header
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Authorization
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v1/health:
+    get:
+      summary: Health Check
+      description: 'PDF A7.1 item 23 asks for GET /api/v1/health specifically; the
+
+        unprefixed /health is kept too since it''s what docker-compose.yml''s
+
+        healthcheck and the existing README already document -- both paths are
+
+        the same trivial liveness check, not two different behaviors.'
+      operationId: health_check_api_v1_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /health:
+    get:
+      summary: Health Check
+      description: 'PDF A7.1 item 23 asks for GET /api/v1/health specifically; the
+
+        unprefixed /health is kept too since it''s what docker-compose.yml''s
+
+        healthcheck and the existing README already document -- both paths are
+
+        the same trivial liveness check, not two different behaviors.'
+      operationId: health_check_health_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+components:
+  schemas:
+    CaptureRequest:
+      properties:
+        amount_paise:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Amount Paise
+      type: object
+      title: CaptureRequest
+    GatewayConfigUpdate:
+      properties:
+        enabled:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Enabled
+        supported_payment_methods:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: 'null'
+          title: Supported Payment Methods
+        cost_percent:
+          anyOf:
+          - type: number
+            minimum: 0.0
+          - type: 'null'
+          title: Cost Percent
+        cost_fixed_paise:
+          anyOf:
+          - type: integer
+            minimum: 0.0
+          - type: 'null'
+          title: Cost Fixed Paise
+        circuit_breaker_failure_threshold:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Circuit Breaker Failure Threshold
+        circuit_breaker_timeout_seconds:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Circuit Breaker Timeout Seconds
+        circuit_breaker_half_open_test_count:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Circuit Breaker Half Open Test Count
+      type: object
+      title: GatewayConfigUpdate
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+          title: Detail
+      type: object
+      title: HTTPValidationError
+    PaymentCreateRequest:
+      properties:
+        merchant_order_id:
+          type: string
+          maxLength: 255
+          minLength: 1
+          title: Merchant Order Id
+        amount_paise:
+          type: integer
+          exclusiveMinimum: 0.0
+          title: Amount Paise
+        currency:
+          type: string
+          maxLength: 3
+          minLength: 3
+          title: Currency
+          default: INR
+        payment_method:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Payment Method
+        gateway:
+          anyOf:
+          - type: string
+            enum:
+            - razorpay
+            - stripe
+            - payu
+            - upi
+          - type: 'null'
+          title: Gateway
+      type: object
+      required:
+      - merchant_order_id
+      - amount_paise
+      title: PaymentCreateRequest
+    RefundRequest:
+      properties:
+        amount_paise:
+          anyOf:
+          - type: integer
+            exclusiveMinimum: 0.0
+          - type: 'null'
+          title: Amount Paise
+        reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason
+      type: object
+      title: RefundRequest
+    RoutingConfigUpdate:
+      properties:
+        weight_success_rate:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Weight Success Rate
+        weight_latency:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Weight Latency
+        weight_cost:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Weight Cost
+        weight_health:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Weight Health
+        weight_fit:
+          type: number
+          maximum: 1.0
+          minimum: 0.0
+          title: Weight Fit
+      type: object
+      required:
+      - weight_success_rate
+      - weight_latency
+      - weight_cost
+      - weight_health
+      - weight_fit
+      title: RoutingConfigUpdate
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Location
+        msg:
+          type: string
+          title: Message
+        type:
+          type: string
+          title: Error Type
+        input:
+          title: Input
+        ctx:
+          type: object
+          title: Context
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+    VoidRequest:
+      properties:
+        reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Reason
+      type: object
+      title: VoidRequest

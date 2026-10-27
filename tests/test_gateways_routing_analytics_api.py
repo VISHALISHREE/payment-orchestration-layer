@@ -43,6 +43,39 @@ def test_gateway_metrics_returns_seeded_numbers(client):
     assert 0 <= body["success_rate"] <= 1
 
 
+def test_gateway_metrics_unknown_gateway_is_404(client):
+    resp = client.get("/api/v1/gateways/not-a-real-gateway/metrics")
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "GATEWAY_NOT_FOUND"
+
+
+def test_gateway_metrics_with_no_recorded_history_at_all_returns_zeroed_defaults(client, db_session):
+    # A brand-new gateway with NO gateway_health_metrics row at all (not
+    # even an aggregate one) -- distinct from the "falls back to aggregate"
+    # case, which every seeded gateway already has data for.
+    import uuid
+
+    from app.models.gateway_config import GatewayConfig
+
+    name = "metrics-test-gw-" + uuid.uuid4().hex[:8]
+    db_session.add(GatewayConfig(gateway=name, display_name="Metrics Test Gateway", enabled=True))
+    db_session.flush()
+
+    resp = client.get(f"/api/v1/gateways/{name}/metrics")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success_count"] == 0
+    assert body["failure_count"] == 0
+    assert body["success_rate"] is None
+    assert body["circuit_state"] == "CLOSED"
+
+
+def test_update_gateway_config_unknown_gateway_is_404(client):
+    resp = client.put("/api/v1/gateways/not-a-real-gateway/config", json={"enabled": False})
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "GATEWAY_NOT_FOUND"
+
+
 def test_update_gateway_config_disable_and_re_enable(client, db_session):
     resp = client.put("/api/v1/gateways/payu/config", json={"enabled": False})
     assert resp.status_code == 200
@@ -141,6 +174,23 @@ def test_analytics_volume_counts_created_transactions(client, merchant):
     after = client.get("/api/v1/analytics/volume").json()
     assert after["total"] == before + 1
     assert after["by_gateway"].get("razorpay", 0) >= 1
+
+
+def test_analytics_volume_since_until_filters_exclude_out_of_range_transactions(client, merchant, db_session):
+    import datetime
+
+    from tests.test_payments_api import headers, payload
+
+    created = client.post("/api/v1/payments", json=payload(merchant), headers=headers(mock_response="success"))
+    assert created.status_code == 201
+
+    future_start = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)
+    excluded = client.get("/api/v1/analytics/volume", params={"since": future_start.isoformat()}).json()
+    assert excluded["total"] == 0
+
+    past_start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    included = client.get("/api/v1/analytics/volume", params={"since": past_start.isoformat()}).json()
+    assert included["total"] >= 1
 
 
 def test_health_endpoint_available_under_api_v1_prefix(client):
