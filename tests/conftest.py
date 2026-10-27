@@ -23,6 +23,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.core.auth import hash_api_key
 from app.db.session import engine, get_db
 from app.main import app
 from app.models.merchant import Merchant
@@ -49,15 +50,28 @@ def db_session(db_connection):
         session.close()
 
 
-@pytest.fixture
-def merchant(db_session) -> Merchant:
-    m = Merchant(
-        name="Test Merchant (rolled back)",
-        api_key_hash="test-hash-" + uuid.uuid4().hex,
-    )
+def make_merchant_with_key(db_session, name: str = "Test Merchant (rolled back)") -> Merchant:
+    """Creates a Merchant with a REAL raw API key + matching sha256 hash
+    (app/core/auth.py's hash_api_key -- the same function the auth
+    dependency verifies against), not just an opaque "hash-looking" string.
+    The raw key is stashed on the instance as `.raw_api_key` (a plain
+    Python attribute, not a mapped column -- never persisted) purely for
+    test convenience, so a test can build an `Authorization: Bearer
+    <raw_api_key>` header for ANY merchant it creates, not just the default
+    `merchant` fixture's identity (see `client` fixture below, and
+    test_fs_scenarios.py's FS-13 test for a second-merchant example).
+    """
+    raw_key = "test-key-" + uuid.uuid4().hex
+    m = Merchant(name=name, api_key_hash=hash_api_key(raw_key))
     db_session.add(m)
     db_session.flush()
+    m.raw_api_key = raw_key
     return m
+
+
+@pytest.fixture
+def merchant(db_session) -> Merchant:
+    return make_merchant_with_key(db_session)
 
 
 @pytest.fixture
@@ -82,7 +96,7 @@ def make_transaction(db_session, merchant):
 
 
 @pytest.fixture
-def client(db_session):
+def client(db_session, merchant):
     """A TestClient whose requests run inside THIS test's own
     rollback-per-test savepoint (see module docstring), via FastAPI's
     dependency_overrides -- not a separate, really-committed connection.
@@ -91,6 +105,14 @@ def client(db_session):
     `merchant`/`make_transaction` fixture rows at all (Postgres
     transaction isolation), making API tests impossible to write safely
     against real fixture data.
+
+    Also sets a default `Authorization: Bearer <merchant.raw_api_key>`
+    header (httpx merges a Client's default headers with any per-call
+    `headers=` a test passes, so existing tests that only override
+    Idempotency-Key/X-Mock-* per call keep authenticating as `merchant`
+    with no changes needed). A test that needs to act as a DIFFERENT
+    merchant overrides Authorization explicitly for that one call -- see
+    test_fs_scenarios.py's FS-13 test.
     """
 
     def _override_get_db():
@@ -98,6 +120,6 @@ def client(db_session):
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
-        yield TestClient(app)
+        yield TestClient(app, headers={"Authorization": f"Bearer {merchant.raw_api_key}"})
     finally:
         app.dependency_overrides.pop(get_db, None)

@@ -79,6 +79,19 @@ class IdempotencyKeyConflictError(Exception):
         )
 
 
+class AuthenticationError(Exception):
+    """Raised when the Authorization header is missing, malformed, or does
+    not match any merchant's api_key_hash. Maps to 401 via the handler in
+    app/main.py, using the PDF Section A7.2 error envelope -- never
+    FastAPI's default {"detail": ...} shape, so every error response in
+    this project has one consistent shape regardless of where it's raised.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"Authentication failed: {reason}")
+
+
 class IdempotencyKeyInProgressError(Exception):
     """Raised when a request with this (merchant_id, key) is already being
     processed by another in-flight request (status still PROCESSING). The

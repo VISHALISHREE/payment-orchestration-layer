@@ -25,6 +25,20 @@ Section A3.2:
   are excluded from scoring entirely before this point (never routed to
   at all, per A3.3: "No requests routed to this gateway" while OPEN), so
   HealthScore == 0.0 never actually appears on a scored, available gateway.
+- Circuit breaker state (and the success/latency history backing the
+  score) is looked up per (gateway, payment_method) -- PDF A3.3's
+  "implemented per-gateway and per-payment-method" requirement -- via
+  CircuitBreakerService's fallback-to-aggregate lookup (see that module's
+  docstring): a gateway/method pair with no history of its own is judged
+  by the gateway's overall numbers, not treated as having zero evidence.
+- HALF_OPEN tie-break (PDF A3.2, literal text): "If the selected gateway
+  is in a degraded state (circuit breaker half-open), the second-highest
+  scoring gateway is preferred unless the score difference is greater
+  than 20%." Applied below AFTER the initial score-descending sort: if the
+  top-ranked gateway is HALF_OPEN and a second candidate exists, the
+  second is selected UNLESS (winner.score - second.score) / winner.score
+  exceeds 0.20 -- i.e. normally prefer the non-degraded alternative, but
+  not if doing so would cost more than a 20% drop in score.
 - FitScore = 1.0 if the gateway's gateway_config.supported_payment_methods
   includes the requested payment_method (or no method was specified),
   else 0.0.
@@ -132,12 +146,14 @@ class GatewayRouter:
         candidates = self._candidates(session, payment_method)
 
         # Circuit-open gateways are excluded entirely, not merely
-        # down-scored -- PDF A3.3.
-        available = [c for c in candidates if self._breaker.is_available(session, c.gateway)]
+        # down-scored -- PDF A3.3. Availability and metrics are both
+        # looked up per (gateway, payment_method) -- A3.3's per-method
+        # granularity requirement.
+        available = [c for c in candidates if self._breaker.is_available(session, c.gateway, payment_method)]
         if not available:
             raise NoAvailableGatewayError(payment_method)
 
-        rows = {c.gateway: self._breaker.get_latest_metrics(session, c.gateway) for c in available}
+        rows = {c.gateway: self._breaker.get_latest_metrics(session, c.gateway, payment_method) for c in available}
 
         success_rates: dict[str, float] = {}
         latencies: dict[str, float] = {}
@@ -191,6 +207,17 @@ class GatewayRouter:
         # stable, and testable, not an invented sophistication.
         scores.sort(key=lambda s: (-s.score, s.gateway))
         winner = scores[0]
+
+        # PDF A3.2's HALF_OPEN degraded-gateway rule (see module docstring
+        # for the exact quoted text): if the top-ranked gateway is
+        # currently HALF_OPEN and there's a runner-up, prefer the runner-up
+        # UNLESS doing so would cost more than a 20% score drop -- in which
+        # case stick with the (degraded but clearly best) original winner.
+        if circuit_states.get(winner.gateway) == HALF_OPEN and len(scores) > 1:
+            runner_up = scores[1]
+            score_drop = (winner.score - runner_up.score) / winner.score if winner.score != 0 else 0.0
+            if score_drop <= 0.20:
+                winner = runner_up
 
         for s in scores:
             session.add(

@@ -524,19 +524,26 @@ def test_fs12_upi_collect_flow_timeout(client, db_session, merchant):
 
 
 def test_fs13_gateway_idempotency_key_collision_across_merchants(client, db_session, merchant):
-    from app.models.merchant import Merchant
+    from tests.conftest import make_merchant_with_key
 
-    other_merchant = Merchant(name="FS-13 second merchant", api_key_hash="h-" + uuid.uuid4().hex)
-    db_session.add(other_merchant)
-    db_session.flush()
+    other_merchant = make_merchant_with_key(db_session, name="FS-13 second merchant")
 
     shared_key = "shared-collision-key-" + uuid.uuid4().hex
 
     first = client.post(
         "/api/v1/payments", json=_payload(merchant), headers=_headers(shared_key, "success")
     )
+    # The default `client` fixture authenticates as `merchant` -- this
+    # second request must authenticate as the DIFFERENT `other_merchant`
+    # instead, which is the entire point of this scenario (same
+    # idempotency key, two merchants). merchant_id is no longer a body
+    # field (derived from the Authorization header -- see
+    # app/core/auth.py), so overriding it here is what actually makes
+    # this request a different merchant's, not `_payload`'s merchant_id.
     second = client.post(
-        "/api/v1/payments", json=_payload(other_merchant), headers=_headers(shared_key, "success")
+        "/api/v1/payments",
+        json=_payload(other_merchant),
+        headers={**_headers(shared_key, "success"), "Authorization": f"Bearer {other_merchant.raw_api_key}"},
     )
 
     assert first.status_code == 201

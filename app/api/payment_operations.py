@@ -36,11 +36,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.payments import _to_response, circuit_breaker, idempotency_service, state_machine
+from app.core.auth import get_current_merchant
 from app.core.errors import error_response
 from app.core.exceptions import IdempotencyKeyConflictError, IdempotencyKeyInProgressError
+from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
 from app.gateways import MOCK_ADAPTERS, OutcomeCategory
 from app.gateways.base import MockControl
+from app.models.merchant import Merchant
 from app.models.refund import Refund
 from app.models.transaction import Transaction
 from app.models.transaction_state_log import TransactionStateLog
@@ -55,6 +58,22 @@ from app.schemas.payment import (
 router = APIRouter(prefix="/api/v1", tags=["payments"])
 
 
+def _load_owned_transaction(
+    db: Session, payment_id: uuid.UUID, current_merchant: Merchant
+) -> Transaction | JSONResponse:
+    """Loads a transaction and enforces merchant-level authorization in one
+    place. A transaction owned by a DIFFERENT merchant returns the exact
+    same 404 as a nonexistent one -- deliberately indistinguishable, so this
+    API can never be used to probe which transaction IDs exist under
+    another merchant's account (PDF A7.1 Day 11-12 authorization
+    requirement; see app/core/auth.py's module docstring).
+    """
+    txn = db.get(Transaction, payment_id)
+    if txn is None or txn.merchant_id != current_merchant.id:
+        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+    return txn
+
+
 def _mock_from_headers(
     mock_response: str | None, mock_delay_ms: int, mock_gateway_down: bool
 ) -> MockControl:
@@ -62,7 +81,9 @@ def _mock_from_headers(
 
 
 def _gateway_log(result) -> dict[str, Any]:
-    return {"category": result.category.value, "raw_provider_status": result.raw_provider_status}
+    return redact_gateway_response(
+        {"category": result.category.value, "raw_provider_status": result.raw_provider_status}
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -70,20 +91,54 @@ def _gateway_log(result) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/payments/{payment_id}")
-def get_payment(payment_id: uuid.UUID, db: Session = Depends(get_db)) -> JSONResponse:
-    txn = db.get(Transaction, payment_id)
+@router.get("/payments")
+def find_payment_by_merchant_order_id(
+    merchant_order_id: str,
+    db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
+) -> JSONResponse:
+    """GET /api/v1/payments?merchant_order_id={id} -- PDF A7.1 item 3.
+    Scoped to the authenticated merchant: two different merchants may
+    reuse the same merchant_order_id (it's merchant-chosen, not globally
+    unique) without colliding, matching this project's merchant-scoped
+    design everywhere else (idempotency keys, FS-13).
+    """
+    txn = db.execute(
+        select(Transaction).where(
+            Transaction.merchant_id == current_merchant.id,
+            Transaction.merchant_order_id == merchant_order_id,
+        )
+    ).scalar_one_or_none()
     if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+        return error_response(
+            404, "TRANSACTION_NOT_FOUND", f"No transaction found with merchant_order_id {merchant_order_id!r}."
+        )
+    response = _to_response(txn, None)
+    return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
+
+
+@router.get("/payments/{payment_id}")
+def get_payment(
+    payment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
+) -> JSONResponse:
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
     response = _to_response(txn, None)
     return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
 
 
 @router.get("/payments/{payment_id}/timeline")
-def get_payment_timeline(payment_id: uuid.UUID, db: Session = Depends(get_db)) -> JSONResponse:
-    txn = db.get(Transaction, payment_id)
-    if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+def get_payment_timeline(
+    payment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
+) -> JSONResponse:
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
     logs = (
         db.execute(
             select(TransactionStateLog)
@@ -109,10 +164,14 @@ def get_payment_timeline(payment_id: uuid.UUID, db: Session = Depends(get_db)) -
 
 
 @router.get("/payments/{payment_id}/refunds")
-def list_refunds(payment_id: uuid.UUID, db: Session = Depends(get_db)) -> JSONResponse:
-    txn = db.get(Transaction, payment_id)
-    if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+def list_refunds(
+    payment_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
+) -> JSONResponse:
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
     refunds = (
         db.execute(select(Refund).where(Refund.transaction_id == payment_id).order_by(Refund.created_at))
         .scalars()
@@ -139,6 +198,7 @@ def capture_payment(
     payment_id: uuid.UUID,
     body: CaptureRequest,
     db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
@@ -146,9 +206,9 @@ def capture_payment(
 ) -> JSONResponse:
     mock = _mock_from_headers(mock_response, mock_delay_ms, mock_gateway_down)
 
-    txn = db.get(Transaction, payment_id)
-    if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
 
     # Idempotency check happens BEFORE state/amount validation -- a cached
     # replay must return the ORIGINAL result regardless of the
@@ -198,9 +258,9 @@ def capture_payment(
     result = adapter.capture(txn.gateway_reference, capture_amount, mock)
 
     if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, txn.gateway)
+        circuit_breaker.record_success(db, txn.gateway, payment_method=txn.payment_method)
     else:
-        circuit_breaker.record_failure(db, txn.gateway)
+        circuit_breaker.record_failure(db, txn.gateway, payment_method=txn.payment_method)
 
     gateway_response_log = _gateway_log(result)
 
@@ -246,6 +306,7 @@ def void_payment(
     payment_id: uuid.UUID,
     body: VoidRequest,
     db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
@@ -253,9 +314,9 @@ def void_payment(
 ) -> JSONResponse:
     mock = _mock_from_headers(mock_response, mock_delay_ms, mock_gateway_down)
 
-    txn = db.get(Transaction, payment_id)
-    if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
 
     try:
         idem_result = idempotency_service.begin(
@@ -283,9 +344,9 @@ def void_payment(
     result = adapter.void(txn.gateway_reference, mock)
 
     if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, txn.gateway)
+        circuit_breaker.record_success(db, txn.gateway, payment_method=txn.payment_method)
     else:
-        circuit_breaker.record_failure(db, txn.gateway)
+        circuit_breaker.record_failure(db, txn.gateway, payment_method=txn.payment_method)
 
     gateway_response_log = _gateway_log(result)
 
@@ -323,6 +384,7 @@ def refund_payment(
     payment_id: uuid.UUID,
     body: RefundRequest,
     db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
@@ -330,9 +392,9 @@ def refund_payment(
 ) -> JSONResponse:
     mock = _mock_from_headers(mock_response, mock_delay_ms, mock_gateway_down)
 
-    txn = db.get(Transaction, payment_id)
-    if txn is None:
-        return error_response(404, "TRANSACTION_NOT_FOUND", f"No transaction found with id {payment_id}.")
+    txn = _load_owned_transaction(db, payment_id, current_merchant)
+    if isinstance(txn, JSONResponse):
+        return txn
 
     # Idempotency check first (see capture_payment's comment for why) --
     # hashes the raw requested amount_paise (possibly None), not a
@@ -386,9 +448,9 @@ def refund_payment(
     result = adapter.refund(txn.gateway_reference, refund_amount, mock)
 
     if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, txn.gateway)
+        circuit_breaker.record_success(db, txn.gateway, payment_method=txn.payment_method)
     else:
-        circuit_breaker.record_failure(db, txn.gateway)
+        circuit_breaker.record_failure(db, txn.gateway, payment_method=txn.payment_method)
 
     gateway_response_log = _gateway_log(result)
 

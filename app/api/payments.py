@@ -63,12 +63,15 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.auth import get_current_merchant
 from app.core.errors import error_response
 from app.core.exceptions import IdempotencyKeyConflictError, IdempotencyKeyInProgressError
+from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
 from app.gateways import MOCK_ADAPTERS, OutcomeCategory
 from app.gateways.base import MockControl
 from app.gateways.base import PaymentRequest as GatewayPaymentRequest
+from app.models.merchant import Merchant
 from app.models.transaction import Transaction
 from app.schemas.payment import PaymentCreateRequest, PaymentResponse
 from app.services.circuit_breaker import CircuitBreakerService
@@ -119,6 +122,7 @@ def _to_response(txn: Transaction, outcome_category: str | None) -> PaymentRespo
 def create_payment(
     body: PaymentCreateRequest,
     db: Session = Depends(get_db),
+    current_merchant: Merchant = Depends(get_current_merchant),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
@@ -128,7 +132,7 @@ def create_payment(
 
     try:
         idem_result = idempotency_service.begin(
-            db, body.merchant_id, idempotency_key, _business_request_data(body)
+            db, current_merchant.id, idempotency_key, _business_request_data(body)
         )
     except IdempotencyKeyInProgressError:
         return error_response(
@@ -148,7 +152,7 @@ def create_payment(
         return JSONResponse(status_code=idem_result.response_code, content=idem_result.response_body)
 
     txn = Transaction(
-        merchant_id=body.merchant_id,
+        merchant_id=current_merchant.id,
         merchant_order_id=body.merchant_order_id,
         amount_paise=body.amount_paise,
         currency=body.currency,
@@ -190,7 +194,7 @@ def create_payment(
             # gateway outcome), so fail() (safe-to-retry) is correct for
             # the idempotency key.
             db.rollback()
-            idempotency_service.fail(db, body.merchant_id, idempotency_key, response_code=503)
+            idempotency_service.fail(db, current_merchant.id, idempotency_key, response_code=503)
             return error_response(503, "NO_AVAILABLE_GATEWAY", str(exc))
         selected_gateway = winning_score.gateway
         routing_metadata = {
@@ -218,14 +222,14 @@ def create_payment(
     # coherently, never whether THIS payment was approved -- see module
     # docstring and app/services/circuit_breaker.py.
     if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, selected_gateway)
+        circuit_breaker.record_success(db, selected_gateway, payment_method=body.payment_method)
     else:
-        circuit_breaker.record_failure(db, selected_gateway)
+        circuit_breaker.record_failure(db, selected_gateway, payment_method=body.payment_method)
 
-    gateway_response_log = {
+    gateway_response_log = redact_gateway_response({
         "category": result.category.value,
         "raw_provider_status": result.raw_provider_status,
-    }
+    })
 
     if result.category == OutcomeCategory.CONFIRMED_SUCCESS:
         # TransactionStateMachine.transition() only writes gateway_reference
@@ -243,7 +247,7 @@ def create_payment(
         )
         response = _to_response(txn, result.category.value)
         idempotency_service.complete(
-            db, body.merchant_id, idempotency_key, response_code=201,
+            db, current_merchant.id, idempotency_key, response_code=201,
             response_body=response.model_dump(mode="json"),
         )
         return JSONResponse(status_code=201, content=response.model_dump(mode="json"))
@@ -260,7 +264,7 @@ def create_payment(
         )
         response = _to_response(txn, result.category.value)
         idempotency_service.complete(
-            db, body.merchant_id, idempotency_key, response_code=201,
+            db, current_merchant.id, idempotency_key, response_code=201,
             response_body=response.model_dump(mode="json"),
         )
         return JSONResponse(status_code=201, content=response.model_dump(mode="json"))

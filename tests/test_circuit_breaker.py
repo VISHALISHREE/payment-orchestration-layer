@@ -235,3 +235,49 @@ def test_seeded_gateways_start_closed_and_available(db_session, gateway):
         select(GatewayHealthMetric).where(GatewayHealthMetric.gateway == gateway)
     ).scalars().all()
     assert len(row) >= 1  # the seed row exists
+
+
+# ---------------------------------------------------------------------------
+# 8. Per-payment-method granularity (PDF A3.3: "may be healthy for card
+#    payments but degraded for UPI") -- see module docstring for the
+#    fallback-to-aggregate semantics this depends on.
+# ---------------------------------------------------------------------------
+
+
+def test_failures_for_one_payment_method_do_not_affect_another(db_session, test_gateway):
+    # Tip the "upi" bucket to OPEN; "card" must stay completely unaffected
+    # -- a different bucket entirely, not merely a different score.
+    for _ in range(3):
+        cb.record_failure(db_session, test_gateway, payment_method="upi")
+    assert cb.get_state(db_session, test_gateway, "upi").state == OPEN
+    assert cb.get_state(db_session, test_gateway, "card").state == CLOSED
+    assert cb.is_available(db_session, test_gateway, "card") is True
+    assert cb.is_available(db_session, test_gateway, "upi") is False
+
+
+def test_method_specific_bucket_falls_back_to_aggregate_when_empty(db_session, test_gateway):
+    # Before ANY method-specific traffic, a method-specific read must fall
+    # back to the gateway-wide aggregate bucket -- a brand-new payment
+    # method shouldn't look like "zero evidence, wide open" when the
+    # gateway itself already has a known-bad aggregate history.
+    for _ in range(3):
+        cb.record_failure(db_session, test_gateway)  # aggregate bucket (no payment_method)
+    assert cb.get_state(db_session, test_gateway).state == OPEN
+
+    # "netbanking" has never been recorded specifically -- falls back to
+    # the aggregate's OPEN state rather than defaulting to CLOSED.
+    assert cb.get_state(db_session, test_gateway, "netbanking").state == OPEN
+
+
+def test_once_method_specific_bucket_exists_it_is_authoritative_not_the_aggregate(db_session, test_gateway):
+    # Aggregate bucket is unhealthy...
+    for _ in range(3):
+        cb.record_failure(db_session, test_gateway)
+    assert cb.get_state(db_session, test_gateway).state == OPEN
+
+    # ...but "card" has its OWN healthy history recorded directly -- once
+    # that bucket exists, it must be authoritative for "card", not
+    # overridden by the (worse) aggregate bucket.
+    cb.record_success(db_session, test_gateway, payment_method="card")
+    assert cb.get_state(db_session, test_gateway, "card").state == CLOSED
+    assert cb.is_available(db_session, test_gateway, "card") is True

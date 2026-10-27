@@ -1,30 +1,45 @@
 from fastapi import FastAPI, Request
 
+from app.api.analytics import router as analytics_router
+from app.api.gateways import router as gateways_router
 from app.api.payment_operations import router as payment_operations_router
 from app.api.payments import router as payments_router
 from app.api.reconciliation import router as reconciliation_router
+from app.api.routing import router as routing_router
 from app.api.webhooks import router as webhooks_router
 from app.core.errors import error_response
-from app.core.exceptions import InvalidStateTransitionException, TransactionNotFoundError
+from app.core.exceptions import AuthenticationError, InvalidStateTransitionException, TransactionNotFoundError
 
 app = FastAPI(title="Payment Orchestration Layer")
 app.include_router(payments_router)
 app.include_router(payment_operations_router)
 app.include_router(webhooks_router)
 app.include_router(reconciliation_router)
+app.include_router(gateways_router)
+app.include_router(routing_router)
+app.include_router(analytics_router)
 
 
 @app.get("/health")
+@app.get("/api/v1/health")
 def health_check():
+    """PDF A7.1 item 23 asks for GET /api/v1/health specifically; the
+    unprefixed /health is kept too since it's what docker-compose.yml's
+    healthcheck and the existing README already document -- both paths are
+    the same trivial liveness check, not two different behaviors.
+    """
     return {"status": "ok"}
 
 
 # Global exception handlers: translate internal exceptions into the PDF
 # Section A7.2 standard error envelope rather than leaking a raw traceback
-# or an ad-hoc shape. These two should be rare in normal operation (the
-# payments route's own fixed CREATED -> ROUTE_SELECTED -> AUTH_INITIATED
-# sequence should never produce an invalid transition) -- they exist as a
-# safety net for bugs, not an expected code path.
+# or an ad-hoc shape. InvalidStateTransitionException/TransactionNotFoundError
+# should be rare in normal operation (the payments route's own fixed
+# CREATED -> ROUTE_SELECTED -> AUTH_INITIATED sequence should never produce
+# an invalid transition) -- they exist as a safety net for bugs, not an
+# expected code path. AuthenticationError, by contrast, is an expected,
+# routine outcome (a missing/bad API key) handled the same way for
+# consistency of error shape across the whole API.
 @app.exception_handler(InvalidStateTransitionException)
 def handle_invalid_transition(request: Request, exc: InvalidStateTransitionException):
     return error_response(
@@ -43,3 +58,8 @@ def handle_invalid_transition(request: Request, exc: InvalidStateTransitionExcep
 @app.exception_handler(TransactionNotFoundError)
 def handle_transaction_not_found(request: Request, exc: TransactionNotFoundError):
     return error_response(404, "TRANSACTION_NOT_FOUND", str(exc))
+
+
+@app.exception_handler(AuthenticationError)
+def handle_authentication_error(request: Request, exc: AuthenticationError):
+    return error_response(401, "UNAUTHORIZED", str(exc))

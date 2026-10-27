@@ -361,14 +361,21 @@ def test_open_circuit_excludes_gateway_from_auto_routing(client, db_session, mer
 def test_ambiguous_outcome_does_not_open_the_circuit_from_a_single_timeout(client, db_session, merchant):
     # A single timeout must count as ONE additional operational failure
     # signal, never as evidence this specific payment failed, and must
-    # not by itself trip a breaker whose threshold is 5. UPI's seeded
-    # baseline already carries 1 failure (see the seed migration's
-    # module docstring), so one more call makes 2 -- still well below
-    # threshold, and specifically NOT the 1330 the old, buggy raw
-    # historical total would have produced.
+    # not by itself trip a breaker whose threshold is 5. Checked against
+    # the (upi, payment_method="upi") bucket specifically (Phase "per-
+    # payment-method circuit breaker granularity," PDF A3.3): this request
+    # passes payment_method="upi", so CircuitBreakerService.record_failure()
+    # writes to that specific bucket, not the gateway-wide aggregate one --
+    # see app/services/circuit_breaker.py's module docstring for the
+    # fallback-to-aggregate read semantics this depends on. No row exists
+    # yet for this SPECIFIC bucket, so this baseline read falls back to
+    # the gateway-wide aggregate bucket (which carries UPI's seeded
+    # baseline) -- still correctly reflects "the gateway's current
+    # evidence" either way, which is all this test needs as its starting
+    # point for the before/after delta below.
     from app.services.circuit_breaker import CircuitBreakerService
 
-    baseline = CircuitBreakerService().get_state(db_session, "upi").consecutive_failures
+    baseline = CircuitBreakerService().get_state(db_session, "upi", "upi").consecutive_failures
 
     resp = client.post(
         "/api/v1/payments",
@@ -379,7 +386,7 @@ def test_ambiguous_outcome_does_not_open_the_circuit_from_a_single_timeout(clien
 
     from app.services.circuit_breaker import CLOSED
 
-    state = CircuitBreakerService().get_state(db_session, "upi")
+    state = CircuitBreakerService().get_state(db_session, "upi", "upi")
     assert state.state == CLOSED
     assert state.consecutive_failures == baseline + 1
 
@@ -387,6 +394,8 @@ def test_ambiguous_outcome_does_not_open_the_circuit_from_a_single_timeout(clien
 def test_confirmed_decline_does_not_count_against_circuit_health(client, db_session, merchant):
     # A clean decline means the gateway answered perfectly correctly --
     # it must never count toward the circuit breaker's failure streak.
+    # Checked against the (upi, payment_method="upi") bucket this request
+    # actually writes to -- see the per-payment-method note above.
     client.post(
         "/api/v1/payments",
         json=payload_auto_routed(merchant, payment_method="upi"),
@@ -395,6 +404,6 @@ def test_confirmed_decline_does_not_count_against_circuit_health(client, db_sess
 
     from app.services.circuit_breaker import CLOSED, CircuitBreakerService
 
-    state = CircuitBreakerService().get_state(db_session, "upi")
+    state = CircuitBreakerService().get_state(db_session, "upi", "upi")
     assert state.state == CLOSED
     assert state.consecutive_failures == 0
