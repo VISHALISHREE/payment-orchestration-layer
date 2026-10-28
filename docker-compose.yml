@@ -27,8 +27,18 @@ services:
     # Migrations run on every container start (idempotent -- Alembic
     # no-ops if already at head), so the app is always schema-current
     # without a separate manual step. See README.md for details.
+    #
+    # --workers 4 matches the PDF B4.1 test VM's 4 vCPUs. This project's
+    # payment creation flow holds one DB connection per request for the
+    # request's entire lifetime (see app/db/session.py's comment); a
+    # single worker process was diagnosed as the primary cause of the
+    # connection-pool exhaustion seen under k6's 100-VU benchmark
+    # (docs/performance-diagnosis.md) -- 4 independent worker processes,
+    # each with its own 40-connection pool ceiling (20 + 20 overflow,
+    # app/db/session.py), gives real additional concurrency headroom
+    # instead of forcing everything through one process's pool and GIL.
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
 
 volumes:
   postgres_data:
