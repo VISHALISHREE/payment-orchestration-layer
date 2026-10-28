@@ -1,6 +1,10 @@
 services:
   postgres:
     image: postgres:15
+    # The :- defaults below (payment_app / payment_app_dev_password) are
+    # for LOCAL DEVELOPMENT ONLY -- set real POSTGRES_USER/PASSWORD/DB
+    # env vars (e.g. in a .env file, never committed -- see .gitignore)
+    # before running this anywhere beyond a local machine.
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-payment_app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payment_app_dev_password}
