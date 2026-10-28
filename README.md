@@ -93,17 +93,50 @@ of clearly-labeled data to the database (the audit-log trigger makes it
 impossible to clean up after itself). To run the full suite including it:
 
 ```bash
+# Excludes the one test described above (keeps the database clean):
 pytest -q --deselect tests/test_state_machine.py::test_concurrent_transition_attempts_only_one_succeeds
-# or, to include it and accept the permanent test row:
+
+# Includes it (accepts one more permanent, clearly-labeled test row):
 pytest -q
 ```
 
-(Either command works; the first is what this project's own development
-process used throughout, to keep the database clean between runs.)
+With coverage:
+```bash
+pytest --cov=app --cov-report=term-missing -q --deselect tests/test_state_machine.py::test_concurrent_transition_attempts_only_one_succeeds
+```
 
-As of this writing: **261 passing, 1 skipped (FS-14, see below), 1
-deliberately deselected**, full suite runs in under 10 seconds against a
-local Postgres instance.
+As of this writing: **307 passing, 1 skipped (FS-14, see below), 1
+deliberately deselected**, 96% coverage, full suite runs in under 15
+seconds against a local Postgres instance. See
+`docs/test-coverage-report.md` for the per-file breakdown (every
+uncovered line explained, not just the aggregate percentage).
+
+## Running the performance benchmark
+
+```bash
+# 1. Start the full stack (needs a real Docker daemon):
+docker compose up --build -d
+
+# 2. Create a merchant and get a raw API key (see "API usage examples"
+#    above for the one-liner that does this).
+
+# 3. Run the k6 script (needs k6 installed: https://k6.io/docs/get-started/installation/):
+MERCHANT_KEY="<raw key from step 2>" k6 run scripts/payment-benchmark.js
+```
+
+`scripts/payment-benchmark.js` is the exact script that originally
+surfaced the connection-pool-exhaustion bug documented in
+`docs/performance-diagnosis.md` (100 VUs, 5 minutes, p95 < 1000ms and
+HTTP failure rate < 1% thresholds). That bug is now fixed
+(`app/db/session.py`'s pool sizing + `docker-compose.yml`'s `--workers
+4`) and verified via a different, real methodology — see
+`docs/performance-diagnosis.md` for the full before/after numbers.
+**The exact k6-against-Docker run above has not been executed in this
+development environment** (no Docker daemon available here) — this is
+the one mandatory verification step a reviewer with Docker/k6 available
+should run before considering performance fully confirmed. See
+`docs/performance-benchmarks.md` for a local, non-Docker approximation
+that WAS run, with its own honestly-reported results.
 
 ## API usage examples
 
@@ -344,9 +377,15 @@ Documented honestly rather than silently omitted — see
   "create account / rotate key" endpoint.
 - **No rate limiting** (PDF A8.4) or **distributed tracing / `trace_id`
   propagation** (PDF A8.5) — not implemented.
-- **Performance benchmarks (PDF Section B3)** — not run against this
-  codebase; no k6/Artillery load test has been executed in this
-  environment.
+- **The exact PDF Section B3 benchmark (k6, 100 VUs, 5 min, against
+  Docker) has not been run in this environment** — no Docker/k6 here. A
+  real connection-pool-exhaustion bug THIS benchmark surfaced (75.93%
+  failure rate, p95 ~60s) has been diagnosed and fixed
+  (`docs/performance-diagnosis.md`), and verified via a different, real
+  local methodology (0% failures, 7× throughput, same before/after test).
+  The exact k6-against-Docker run is the one remaining step to confirm
+  the PDF's literal p95 target under its literal specified method — see
+  "Running the performance benchmark" above.
 - **`docker-compose up` has not been verified end-to-end** in this sandbox
   (Docker daemon unreachable here) — `docker compose config` confirms the
   file resolves correctly; see "Quick start (Docker)" above for the exact
@@ -357,6 +396,42 @@ Documented honestly rather than silently omitted — see
   Functionally equivalent documentation (request/response schemas, error
   codes, examples via the live Swagger UI at `/docs`); flagged since the
   PDF's wording specifically says "3.0."
+
+## Troubleshooting
+
+- **`sqlalchemy.exc.TimeoutError: QueuePool limit of size N overflow M
+  reached`** — the connection pool is exhausted under concurrent load.
+  Fixed in this project (`app/db/session.py`'s `pool_size=20,
+  max_overflow=20` + `docker-compose.yml`'s `--workers 4`) — see
+  `docs/performance-diagnosis.md` for the full root-cause investigation
+  and sizing rationale. If you see this again after changing the worker
+  count or deployment topology, re-derive the numbers in that doc's
+  Section 4 rather than just increasing the pool blindly.
+- **`RuntimeError: DATABASE_URL is not set`** — copy `.env.example` to
+  `.env` and fill in a real PostgreSQL connection string (see "Local
+  development setup" above). `app/core/config.py` raises this
+  deliberately rather than silently falling back to a default.
+- **`401 UNAUTHORIZED` on every request** — every endpoint except
+  `/webhooks/*` needs `Authorization: Bearer <api_key>`. See "API usage
+  examples" above for how to create a merchant and get a usable key; make
+  sure you're hashing/storing it exactly as `app/core/auth.py` expects
+  (SHA-256 of the raw key, no salt).
+- **A webhook returns `401 INVALID_WEBHOOK_SIGNATURE`** — the signature
+  must be computed over the RAW request body bytes, not a re-serialized
+  JSON object (re-serializing can reorder keys or change whitespace,
+  changing the bytes the signature was actually computed over). See
+  `app/webhooks/signatures.py` and the webhook `curl` example above.
+- **`docker compose up` fails to even start** — confirm Docker Desktop
+  (or your Docker daemon) is actually running; `docker compose config`
+  (no daemon needed) will still validate the compose file syntax
+  independently of whether the daemon is reachable.
+- **A test leaves a row in the database that won't go away** — by
+  design, for `tests/test_state_machine.py`'s concurrency test and any
+  real-load diagnostic run against a non-test connection (see
+  `docs/performance-diagnosis.md` Section 6). The audit-log trigger
+  rejects `UPDATE`/`DELETE` on `transaction_state_log`, so these rows are
+  permanent; they're always clearly labeled (merchant names and
+  `merchant_order_id` prefixes say what created them) and harmless.
 
 ## Project structure
 
