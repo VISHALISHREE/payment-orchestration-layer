@@ -4,11 +4,21 @@ Sequencing, and why it's safe (see docs/payment-outcome-design-proposal.md
 and the approved implementation plan for the full reasoning):
 
 1. Insert the Transaction row (CREATED), flush (not yet committed).
-2. transition() -> ROUTE_SELECTED  -- commits.
-3. transition() -> AUTH_INITIATED  -- commits. This is durable BEFORE the
-   adapter is ever called: a crash at any point after this can never
-   produce "we called a gateway with zero record of trying," which is
-   exactly what the non-negotiable payment-safety rules require.
+2. transition() -> ROUTE_SELECTED  -- flushed, NOT yet committed
+   (commit=False; see docs/performance-diagnosis-p95.md for why batching
+   this with step 3 is safe and why it isn't for step 3 itself).
+3. transition() -> AUTH_INITIATED  -- commits (together with step 2, in
+   ONE commit). This is durable BEFORE the adapter is ever called: a
+   crash at any point after this can never produce "we called a gateway
+   with zero record of trying," which is exactly what the non-negotiable
+   payment-safety rules require. Combining steps 2 and 3 into one commit
+   is safe specifically because nothing between them depends on
+   ROUTE_SELECTED being independently durable before AUTH_INITIATED is
+   computed -- the actual safety invariant ("both committed before the
+   gateway call") holds either way, and a single combined commit is
+   strictly MORE atomic than two separate ones (eliminates the
+   previously-possible crash window where ROUTE_SELECTED was durable but
+   AUTH_INITIATED wasn't).
 4. Call the selected mock adapter. This is the only "external" call.
 5. Map the result:
      CONFIRMED_SUCCESS / CONFIRMED_FAILURE -> fire the matching state
@@ -52,6 +62,20 @@ CONFIRMED_SUCCESS and CONFIRMED_FAILURE both call record_success() (the
 gateway answered coherently, whichever way) -- only PENDING/AMBIGUOUS/
 UNRECOGNIZED call record_failure() (the gateway did NOT give a clean
 answer). A clean decline never counts against a gateway's health.
+
+Performance pass (docs/performance-diagnosis-p95.md): the three
+post-gateway writes for a CONFIRMED outcome (circuit breaker record,
+final state transition, idempotency complete()) are similarly batched
+into ONE commit (commit=False on the first two, default commit=True on
+the last). All three happen AFTER the gateway call already returned, so
+there is no "must be durable before an external call" ordering
+requirement between them -- and if a crash lands between the gateway
+call and this single final commit, NOTHING in this batch has been
+persisted, so the transaction is found at its last truly-durable state
+(AUTH_INITIATED) by reconciliation, exactly the same safe fallback this
+project already uses for a genuinely ambiguous gateway outcome. No new
+failure mode is introduced; three previously-separate crash windows
+collapse into the one that already existed and was already handled.
 """
 
 from __future__ import annotations
@@ -205,7 +229,10 @@ def create_payment(
 
     txn.gateway = selected_gateway
 
-    state_machine.transition(db, txn.id, "ROUTE_SELECTED", metadata=routing_metadata, created_by="api")
+    # Batched into ONE commit (commit=False on the first, default
+    # commit=True on the second) -- see module docstring point 2-3 for
+    # why this is safe.
+    state_machine.transition(db, txn.id, "ROUTE_SELECTED", metadata=routing_metadata, created_by="api", commit=False)
     state_machine.transition(db, txn.id, "AUTH_INITIATED", created_by="api")
 
     adapter = MOCK_ADAPTERS[selected_gateway]()
@@ -220,11 +247,13 @@ def create_payment(
 
     # Circuit breaker: only ever reflects whether the GATEWAY answered
     # coherently, never whether THIS payment was approved -- see module
-    # docstring and app/services/circuit_breaker.py.
+    # docstring and app/services/circuit_breaker.py. commit=False here:
+    # batched into the final transition+idempotency commit below (see
+    # module docstring's "Performance pass" note).
     if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, selected_gateway, payment_method=body.payment_method)
+        circuit_breaker.record_success(db, selected_gateway, payment_method=body.payment_method, commit=False)
     else:
-        circuit_breaker.record_failure(db, selected_gateway, payment_method=body.payment_method)
+        circuit_breaker.record_failure(db, selected_gateway, payment_method=body.payment_method, commit=False)
 
     gateway_response_log = redact_gateway_response({
         "category": result.category.value,
@@ -244,13 +273,19 @@ def create_payment(
             gateway_reference=result.gateway_reference,
             gateway_response=gateway_response_log,
             created_by=f"gateway:{selected_gateway}",
+            commit=False,
         )
         response = _to_response(txn, result.category.value)
+        # Computed once, reused below -- model_dump(mode="json") does real
+        # recursive serialization work (datetime/UUID formatting, etc.);
+        # calling it twice for the identical object was pure waste (see
+        # docs/performance-diagnosis-p95.md's CPU-bound finding).
+        response_dict = response.model_dump(mode="json")
         idempotency_service.complete(
             db, current_merchant.id, idempotency_key, response_code=201,
-            response_body=response.model_dump(mode="json"),
-        )
-        return JSONResponse(status_code=201, content=response.model_dump(mode="json"))
+            response_body=response_dict,
+        )  # commit=True (default) -- this is the one commit for the whole post-gateway batch.
+        return JSONResponse(status_code=201, content=response_dict)
 
     if result.category == OutcomeCategory.CONFIRMED_FAILURE:
         txn.gateway_reference = result.gateway_reference
@@ -261,13 +296,15 @@ def create_payment(
             gateway_reference=result.gateway_reference,
             gateway_response=gateway_response_log,
             created_by=f"gateway:{selected_gateway}",
+            commit=False,
         )
         response = _to_response(txn, result.category.value)
+        response_dict = response.model_dump(mode="json")
         idempotency_service.complete(
             db, current_merchant.id, idempotency_key, response_code=201,
-            response_body=response.model_dump(mode="json"),
+            response_body=response_dict,
         )
-        return JSONResponse(status_code=201, content=response.model_dump(mode="json"))
+        return JSONResponse(status_code=201, content=response_dict)
 
     # PENDING_OR_PROCESSING / AMBIGUOUS_OR_UNKNOWN / UNRECOGNIZED_PROVIDER_RESPONSE:
     # no state transition, no idempotency resolution. Transaction stays

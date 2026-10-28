@@ -161,10 +161,20 @@ class IdempotencyService:
         key: str,
         response_code: int,
         response_body: dict[str, Any] | None = None,
+        *,
+        commit: bool = True,
     ) -> None:
         """Call this after begin() returned outcome="proceed" AND the work
         confirmedly succeeded. Marks the key COMPLETED and caches the
         result for future identical retries.
+
+        `commit=False` (see docs/performance-diagnosis-p95.md): batches
+        this write into a commit the caller is about to make anyway for
+        other writes in the same request (e.g. the final state
+        transition). Safe because this is always the LAST write in the
+        request before the response is returned -- see that call site for
+        why deferring this specific commit cannot produce a worse outcome
+        than this project's existing "leave it PROCESSING" safe fallback.
         """
         session.execute(
             update(IdempotencyKey)
@@ -172,7 +182,10 @@ class IdempotencyService:
             .values(status="COMPLETED", response_code=response_code,
                      response_body=response_body, updated_at=func.now())
         )
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
 
     def fail(
         self,

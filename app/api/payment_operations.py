@@ -274,8 +274,9 @@ def capture_payment(
             gateway_response=gateway_response_log, created_by=f"gateway:{txn.gateway}",
         )
         response = _to_response(txn, result.category.value)
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
+        response_dict = response.model_dump(mode="json")  # computed once, reused -- see docs/performance-diagnosis-p95.md
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response_dict)
+        return JSONResponse(status_code=200, content=response_dict)
 
     if result.category == OutcomeCategory.CONFIRMED_FAILURE:
         txn = state_machine.transition(
@@ -284,8 +285,9 @@ def capture_payment(
             gateway_response=gateway_response_log, created_by=f"gateway:{txn.gateway}",
         )
         response = _to_response(txn, result.category.value)
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
+        response_dict = response.model_dump(mode="json")
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response_dict)
+        return JSONResponse(status_code=200, content=response_dict)
 
     txn = state_machine.log_non_transition_event(
         db, txn.id, f"GATEWAY_OUTCOME_{result.category.value.upper()}",
@@ -357,8 +359,9 @@ def void_payment(
             gateway_response=gateway_response_log, created_by=f"gateway:{txn.gateway}",
         )
         response = _to_response(txn, result.category.value)
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
+        response_dict = response.model_dump(mode="json")
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response_dict)
+        return JSONResponse(status_code=200, content=response_dict)
 
     # No VOID_FAILED state exists -- see module docstring. Stays at
     # VOID_INITIATED either way; only the idempotency resolution differs.
@@ -368,10 +371,11 @@ def void_payment(
         created_by=f"gateway:{txn.gateway}",
     )
     response = _to_response(txn, result.category.value)
+    response_dict = response.model_dump(mode="json")
     if result.category == OutcomeCategory.CONFIRMED_FAILURE:
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
-    return JSONResponse(status_code=202, content=response.model_dump(mode="json"))
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=200, response_body=response_dict)
+        return JSONResponse(status_code=200, content=response_dict)
+    return JSONResponse(status_code=202, content=response_dict)
 
 
 # ---------------------------------------------------------------------------
@@ -478,8 +482,9 @@ def refund_payment(
         )
         db.flush()
         response = _refund_response(result.category.value)
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=201, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=201, content=response.model_dump(mode="json"))
+        response_dict = response.model_dump(mode="json")
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=201, response_body=response_dict)
+        return JSONResponse(status_code=201, content=response_dict)
 
     if result.category == OutcomeCategory.CONFIRMED_FAILURE:
         refund_row.state = "REFUND_FAILED"
@@ -490,8 +495,9 @@ def refund_payment(
         )
         db.flush()
         response = _refund_response(result.category.value)
-        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=201, response_body=response.model_dump(mode="json"))
-        return JSONResponse(status_code=201, content=response.model_dump(mode="json"))
+        response_dict = response.model_dump(mode="json")
+        idempotency_service.complete(db, txn.merchant_id, idempotency_key, response_code=201, response_body=response_dict)
+        return JSONResponse(status_code=201, content=response_dict)
 
     # Pending/ambiguous/unrecognized: refund_row stays REFUND_INITIATED,
     # transaction stays REFUND_INITIATED -- idempotency key left PROCESSING.

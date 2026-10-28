@@ -110,6 +110,7 @@ class TransactionStateMachine:
         gateway_response: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         created_by: str = "system",
+        commit: bool = True,
     ) -> Transaction:
         """Attempt to apply `event` to the transaction identified by
         `transaction_id`. Returns the updated Transaction on success.
@@ -117,7 +118,24 @@ class TransactionStateMachine:
         Raises TransactionNotFoundError if transaction_id doesn't exist.
         Raises InvalidStateTransitionException on an invalid transition —
         the rejected attempt is still recorded in transaction_state_log
-        before the exception is raised, per FS-15.
+        before the exception is raised, per FS-15. A rejected transition
+        always commits regardless of `commit`, since it's an error path,
+        not part of any caller's batched-commit sequence.
+
+        `commit=False` (see docs/performance-diagnosis-p95.md): lets a
+        caller batch this transition into the SAME commit as other writes
+        it's about to make in the same request -- e.g. two transitions
+        that both must happen before a gateway call, or a final transition
+        together with its circuit-breaker/idempotency bookkeeping. The row
+        is still flushed (visible within the same session, FOR UPDATE lock
+        still held until the caller's own commit/rollback), just not yet
+        durably committed. ONLY use this when the caller's very next
+        action, before returning a response, is another DB write destined
+        for the same commit -- never leave a transition's commit() pending
+        across anything that isn't already-queued DB work in this same
+        request (an external call, a response being sent, etc. must never
+        sit between a `commit=False` transition and the commit that
+        actually persists it).
         """
         txn = session.execute(
             select(Transaction).where(Transaction.id == transaction_id).with_for_update()
@@ -168,7 +186,10 @@ class TransactionStateMachine:
             created_by=created_by,
         )
         session.add(log)
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
         return txn
 
     def log_non_transition_event(

@@ -36,8 +36,8 @@ Legend: ✅ Done & verified | ⚠️ Partial / caveat | ❌ Not implemented | �
 | **FS-01..FS-15 scenario tests (B2)** | ⚠️ | `tests/test_fs_scenarios.py` — 14/15 pass, FS-14 skipped | FS-14 (DB connection exhaustion under 5x load) requires PgBouncer/read-replica/queue infra beyond app code; now partially addressed by the pool-sizing fix but not independently re-tested as its own scenario | Low (already disclosed, matches PDF's own framing as largely infra) |
 | **Mock gateway control headers (B4.3)** | ✅ | `app/gateways/base.py` — all 5 `X-Mock-Response` values, delay, gateway-down | none | — |
 | **5 deliberate PDF errors identified (C6)** | ⚠️ | `docs/errors-found.md` (claims all 5, from prior work) | not independently re-verified in THIS pass — flagged rather than silently re-asserted | Low |
-| **Performance benchmarks (B3)** | ⚠️ | `docs/performance-benchmarks.md`, `docs/performance-diagnosis.md` — real measurements, pool-exhaustion failure eliminated (0% failures, 7× throughput in a controlled before/after diagnostic) | the EXACT PDF methodology (k6, 100 VUs, 5 min, against Docker with `--workers 4`) has not been run — Docker/k6 unavailable in this sandbox; p95 target not yet confirmed under that exact setup | **High** — this is the one mandatory, PDF-specified verification step genuinely blocked by environment, not by missing work |
-| **Docker Compose, single-command startup (Day 14)** | 🚧 | `Dockerfile`, `docker-compose.yml`, `docker compose config` validates cleanly | Docker daemon unreachable in this sandbox — never actually run end-to-end here; needs verification on a machine with Docker | **High** |
+| **Performance benchmarks (B3)** | ⚠️ | `docs/performance-diagnosis-p95.md` — REAL k6-against-Docker run (not an estimate): HTTP failure rate 0.00% (target < 1%, **PASS**); p95 1.14s (target < 1000ms, **not met**, down 33% from 1.70s originally reported, throughput up 160%) | p95 target genuinely not met; remaining bottleneck confirmed CPU-bound in the app process (not DB) via `docker stats`, further fix would need CPU profiling (blocked by this container's own security hardening — no ptrace capability) or a larger ORM-to-raw-SQL rewrite judged too risky to attempt without it | **Medium** — failure-rate target met; p95 gap is real, evidenced, and documented, not blocked by environment anymore |
+| **Docker Compose, single-command startup (Day 14)** | ✅ | `Dockerfile`, `docker-compose.yml` — verified end-to-end against a real Docker daemon (`docs/performance-diagnosis-p95.md`), not just `docker compose config` | none | — |
 | **architecture.md, state-machine.md** | ✅ | `docs/architecture.md`, `docs/state-machine.md` | none | — |
 | **routing-algorithm.md (Day 14)** | ✅ | `docs/routing-algorithm.md` | none | — |
 | **OpenAPI 3.0 spec (A7.1)** | ⚠️ | `docs/api-specification.yaml`, generated live from `app.openapi()` | is OpenAPI **3.1.0** (FastAPI/Pydantic-v2's default), not literally 3.0.x — functionally equivalent, documented honestly in README | Low |
@@ -49,15 +49,22 @@ Legend: ✅ Done & verified | ⚠️ Partial / caveat | ❌ Not implemented | �
 
 ## Summary
 
-Of the items above, only two are genuinely still open and both are
-**environment-blocked, not missing implementation**:
+Both items previously listed as environment-blocked have since been run
+for real (Docker and k6 became available in a later session) — see
+`docs/performance-diagnosis-p95.md`:
 
-1. Running the PDF's exact k6-against-Docker performance benchmark to
-   confirm the p95 target is met with the new pool/worker configuration
-   (the underlying bug is fixed and verified by a different, real
-   methodology — see `docs/performance-diagnosis.md`).
-2. Verifying `docker-compose up` end-to-end on a machine with a working
-   Docker daemon.
+- Docker Compose end-to-end: verified working.
+- The exact k6-against-Docker benchmark: run for real. HTTP failure rate
+  target met (0.00%, well under 1%). p95 target (< 1000ms) is **not
+  met** (1.14s) — this is now a genuine, evidenced gap, not an
+  environment limitation. Four real fixes (commit batching, duplicate-
+  serialization removal, reduced logging overhead, Postgres connection/
+  memory tuning) improved p95 by 33% and throughput by 160%; the
+  remaining bottleneck is confirmed CPU-bound in the application process
+  itself (via `docker stats`, not guessed), and closing it further would
+  need either CPU profiling (attempted, blocked by this container's own
+  correct security hardening) or a larger, riskier ORM-to-raw-SQL
+  rewrite not attempted without that evidence.
 
 Everything else marked ⚠️ is a disclosed, reasoned limitation (not a gap
 hidden or asserted away), and everything marked ✅ has test evidence

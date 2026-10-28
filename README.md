@@ -126,17 +126,25 @@ MERCHANT_KEY="<raw key from step 2>" k6 run scripts/payment-benchmark.js
 
 `scripts/payment-benchmark.js` is the exact script that originally
 surfaced the connection-pool-exhaustion bug documented in
-`docs/performance-diagnosis.md` (100 VUs, 5 minutes, p95 < 1000ms and
-HTTP failure rate < 1% thresholds). That bug is now fixed
-(`app/db/session.py`'s pool sizing + `docker-compose.yml`'s `--workers
-4`) and verified via a different, real methodology — see
-`docs/performance-diagnosis.md` for the full before/after numbers.
-**The exact k6-against-Docker run above has not been executed in this
-development environment** (no Docker daemon available here) — this is
-the one mandatory verification step a reviewer with Docker/k6 available
-should run before considering performance fully confirmed. See
-`docs/performance-benchmarks.md` for a local, non-Docker approximation
-that WAS run, with its own honestly-reported results.
+`docs/performance-diagnosis.md`, and was later actually run against the
+real Docker Compose stack — see `docs/performance-diagnosis-p95.md` for
+that full investigation. Current status (real k6-against-Docker numbers,
+not an estimate):
+
+| Metric | Target | Result |
+|---|---|---|
+| HTTP failure rate | < 1% | **0.00%** — PASS |
+| p95 latency | < 1000ms | **1.14s** — not met (down from 1.70s originally; throughput up 160%, 81 → 212 req/sec) |
+
+Four verified fixes got it this far (commit batching, duplicate-
+serialization removal, reduced access-log overhead, Postgres connection/
+memory tuning); the remaining gap is CPU-bound Python/ORM overhead in the
+application process itself (confirmed via `docker stats`, not guessed) —
+see `docs/performance-diagnosis-p95.md` Section 8 for why deeper
+profiling was blocked in that session and what a further fix would
+require. `scripts/payment-benchmark-medium.js` (100 VUs, 40s) is a faster
+sanity-check script for iterating on further fixes before committing to
+a full 5-minute run.
 
 ## API usage examples
 
@@ -377,19 +385,23 @@ Documented honestly rather than silently omitted — see
   "create account / rotate key" endpoint.
 - **No rate limiting** (PDF A8.4) or **distributed tracing / `trace_id`
   propagation** (PDF A8.5) — not implemented.
-- **The exact PDF Section B3 benchmark (k6, 100 VUs, 5 min, against
-  Docker) has not been run in this environment** — no Docker/k6 here. A
-  real connection-pool-exhaustion bug THIS benchmark surfaced (75.93%
-  failure rate, p95 ~60s) has been diagnosed and fixed
-  (`docs/performance-diagnosis.md`), and verified via a different, real
-  local methodology (0% failures, 7× throughput, same before/after test).
-  The exact k6-against-Docker run is the one remaining step to confirm
-  the PDF's literal p95 target under its literal specified method — see
-  "Running the performance benchmark" above.
-- **`docker-compose up` has not been verified end-to-end** in this sandbox
-  (Docker daemon unreachable here) — `docker compose config` confirms the
-  file resolves correctly; see "Quick start (Docker)" above for the exact
-  commands to verify on a machine with Docker running.
+- **PDF Section B3's p95 target (< 1000ms under 100 VUs) is not met.**
+  Run for real against the live Docker + k6 stack (not an estimate): p95
+  is 1.14s, down from an originally-reported 1.70s (33% improvement) with
+  throughput up 160% (81 → 212 req/sec) and the HTTP failure rate target
+  (< 1%) passing cleanly (0.00%). Four verified fixes got it this far;
+  the remaining gap is CPU-bound Python/ORM overhead in the application
+  process, confirmed via `docker stats`, not guessed — see
+  `docs/performance-diagnosis-p95.md` for the full investigation,
+  including why deeper CPU profiling was attempted and blocked (would
+  have required weakening this project's own container security
+  hardening) and what a further fix would realistically require (a
+  larger ORM-to-raw-SQL rewrite judged too risky to attempt without that
+  profiling evidence). See "Running the performance benchmark" above for
+  current numbers and how to reproduce.
+- **`docker-compose up` has been verified end-to-end** (not just
+  `docker compose config`) — the real benchmark above was run against it
+  directly; see `docs/performance-diagnosis-p95.md`.
 - **`docs/api-specification.yaml` is OpenAPI 3.1.0**, not literally 3.0.x —
   generated directly from the running FastAPI app (`app.openapi()`), which
   defaults to 3.1 in the FastAPI/Pydantic-v2 versions this project uses.
@@ -407,6 +419,15 @@ Documented honestly rather than silently omitted — see
   and sizing rationale. If you see this again after changing the worker
   count or deployment topology, re-derive the numbers in that doc's
   Section 4 rather than just increasing the pool blindly.
+- **`psycopg.OperationalError: ... FATAL: sorry, too many clients
+  already`** — a DIFFERENT failure from the one above: PostgreSQL itself
+  (not SQLAlchemy's pool) is refusing new connections because
+  `max_connections` is too low for the total demand across all worker
+  processes (`workers × (pool_size + max_overflow)`). Fixed in this
+  project (`docker-compose.yml`'s postgres `command:` now sets
+  `max_connections=200`) — see `docs/performance-diagnosis-p95.md`
+  Section 4. If you change the worker count or pool sizing, re-check that
+  `max_connections` still covers the worst case.
 - **`RuntimeError: DATABASE_URL is not set`** — copy `.env.example` to
   `.env` and fill in a real PostgreSQL connection string (see "Local
   development setup" above). `app/core/config.py` raises this

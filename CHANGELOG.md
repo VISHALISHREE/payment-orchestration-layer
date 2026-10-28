@@ -123,3 +123,37 @@ Closes the mandatory gaps found in a follow-up audit against the PDF spec:
 300+ tests passing throughout; see `docs/test-coverage-report.md` for the
 current coverage breakdown and `README.md` for the full, current list of
 known limitations.
+
+## Performance pass: connection-pool exhaustion, then p95 latency (real Docker + k6)
+
+Two follow-up performance investigations, both against the REAL Docker
+Compose + k6 stack (not estimates):
+
+- **Connection-pool exhaustion** (`docs/performance-diagnosis.md`): a
+  100-VU k6 run showed a 75.93% failure rate from
+  `sqlalchemy.exc.TimeoutError: QueuePool ... timeout`. Root cause:
+  SQLAlchemy's engine was left at library defaults (15 connections per
+  process) while every request holds one connection for its entire
+  lifetime. Fixed via explicit `pool_size=20, max_overflow=20`
+  (`app/db/session.py`) and 4 uvicorn worker processes
+  (`docker-compose.yml`), each reasoned against PostgreSQL's actual
+  connection limit and the worker count, not blindly increased.
+- **p95 latency** (`docs/performance-diagnosis-p95.md`): with the pool
+  bug fixed, p95 was still 1.7s against a <1000ms target. Four further,
+  evidence-based fixes: (1) batched 6 separate per-request commits down
+  to 3 in `POST /api/v1/payments` (safe — see that doc for the full
+  crash-safety reasoning, re-verified by 310 passing tests including 3
+  new commit-count regression tests), (2) eliminated a duplicate
+  `model_dump(mode="json")` call found in every payment/capture/void/
+  refund response path, (3) reduced uvicorn's per-request access-log
+  overhead under Docker's logging driver, (4) raised Postgres's
+  `max_connections` (100 → 200) and `shared_buffers` (128MB → 256MB) to
+  match the already-reasoned 4-workers × 40-connections-each worst case.
+  Result: p95 1.70s → 1.14s (33% better), throughput 81 → 212 req/sec
+  (160% better), failure rate 0.19% → 0.00%. **The <1000ms p95 target is
+  still not met** — reported honestly; the remaining bottleneck is
+  confirmed CPU-bound in the application process (via `docker stats`),
+  not the database, and closing it further would need CPU profiling
+  (attempted, blocked by this container's own non-root security
+  hardening) or a larger ORM-to-raw-SQL rewrite judged too risky to
+  attempt without that evidence.

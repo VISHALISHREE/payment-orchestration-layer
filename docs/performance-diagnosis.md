@@ -1,5 +1,16 @@
 # Performance Diagnosis: Connection Pool Exhaustion
 
+**Update:** this fix was originally verified only via a local, non-Docker
+approximation (Docker/k6 were unavailable in that session). A follow-up
+session, with real Docker + k6 access, confirmed this fix DID eliminate
+the original `QueuePool ... timeout` bug, but also found a related,
+smaller issue this fix's own Section 4 had already flagged as a risk and
+deferred: Postgres's `max_connections` (100, the unconfigured default)
+didn't leave enough headroom for this fix's own 4-workers × 40-
+connections-each worst case (160). See `docs/performance-diagnosis-p95.md`
+Section 4 for that follow-up fix (`max_connections=200`) and the broader
+p95-latency investigation this update was part of.
+
 ## 1. The reported problem
 
 A k6 benchmark (`scripts/payment-benchmark.js`: 100 VUs, 5 minutes, targets

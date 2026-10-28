@@ -4,20 +4,24 @@ PDF Section B3 / Day 14 deliverable ("Run performance benchmarks against
 the targets in B3... Optimise any endpoints that fail to meet performance
 targets").
 
-**Honesty note up front:** the PDF's own measurement method for this
-section is "automated load testing (k6 or Artillery) against your
-Docker-deployed system" (B3) running on the specified test VM (4 vCPU, 8GB
-RAM, Ubuntu 22.04 — Section B4.1). Neither k6/Artillery nor that VM
-specification is available in this sandboxed development environment (no
-`k6` binary installed; this sandbox cannot install new system tools
-without explicit approval, and the Docker daemon itself was unreachable
-here — see "Docker verification" in `README.md`'s Known Limitations). What
-follows is a **local, non-Docker, single-process approximation** run
-directly against `uvicorn` on localhost, using Python's `httpx` and
-`ThreadPoolExecutor` — real numbers, genuinely measured, but not a
-substitute for the PDF's specified k6-against-Docker methodology. Anyone
-with Docker and k6 available can reproduce the real benchmark with the
-commands in Section 4 below.
+**Update:** Docker and k6 later became available in a subsequent session,
+and the REAL PDF-specified benchmark (k6, 100 VUs, 5 minutes, against the
+live Docker Compose stack) was run directly — see
+`docs/performance-diagnosis-p95.md` for that full investigation and its
+results (failure rate target met: 0.00%; p95 improved 33% via four
+verified fixes but still above the 1000ms target: 1.14s). That document
+supersedes the local approximation below as the authoritative benchmark
+record; Sections 1-4 here are kept for historical context (how the
+connection-pool bug was first diagnosed and fixed before Docker/k6 were
+available).
+
+**Honesty note (historical, see update above):** at the time this section
+was first written, neither k6/Artillery nor a working Docker daemon were
+available in that session's sandboxed environment. What follows is a
+**local, non-Docker, single-process approximation** run directly against
+`uvicorn` on localhost, using Python's `httpx` and `ThreadPoolExecutor` —
+real numbers, genuinely measured, but not a substitute for the PDF's
+specified k6-against-Docker methodology.
 
 ## 1. Method
 
@@ -77,33 +81,19 @@ later noticed in the database.
 
 ## 4. Commands to run the REAL PDF-specified benchmark
 
-On a machine with Docker and k6 available:
+This was later actually run (see `docs/performance-diagnosis-p95.md`) —
+these are the exact commands, now using the tracked script rather than an
+inline one-off:
 
 ```bash
 docker compose up --build -d
-k6 run --vus 100 --duration 5m - <<'EOF'
-import http from 'k6/http';
-export default function () {
-  const payload = JSON.stringify({
-    merchant_order_id: `k6-${__VU}-${__ITER}`,
-    amount_paise: 10000,
-    currency: 'INR',
-    gateway: 'razorpay',
-  });
-  http.post('http://localhost:8000/api/v1/payments', payload, {
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer <a real merchant API key>',
-      'Idempotency-Key': `k6-idem-${__VU}-${__ITER}`,
-      'X-Mock-Response': 'success',
-    },
-  });
-}
-EOF
+# Create a merchant and get a raw API key -- see README.md's "API usage
+# examples" section for the one-liner.
+MERCHANT_KEY="<raw key>" k6 run scripts/payment-benchmark.js
 ```
 
-If that run shows the same throughput ceiling this local approximation
-found, the fix to try first is raising `pool_size`/`max_overflow` on the
-`create_engine()` call in `app/db/session.py` — not implemented as part of
-this pass, since it couldn't be verified against the real k6/Docker setup
-this environment lacks.
+The fix that was actually needed (raising `pool_size`/`max_overflow` on
+`create_engine()` in `app/db/session.py`, plus three further fixes found
+once Docker/k6 became available) is implemented and verified — see
+`docs/performance-diagnosis-p95.md` for the full before/after numbers and
+what honestly remains unmet.

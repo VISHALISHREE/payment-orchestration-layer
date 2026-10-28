@@ -18,6 +18,30 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    # shared_buffers/effective_cache_size raised from Postgres's stock
+    # defaults (128MB/4GB-guess) -- diagnosed under real k6 load
+    # (docs/performance-diagnosis-p95.md) alongside the app-level commit-
+    # batching fix. 256MB is a standard, conservative bump for a
+    # container with 7.5GB available (well within Docker's actual
+    # allocation here), not a blind maximization.
+    #
+    # max_connections raised 100 -> 200: app/db/session.py's pool sizing
+    # (pool_size=20 + max_overflow=20 = 40 per worker) combined with
+    # docker-compose's 4 workers was ALREADY reasoned, in the prior
+    # performance pass, against Postgres's default max_connections=100 --
+    # explicitly flagged there as a worst-case 160 > 100 risk if every
+    # worker saturated simultaneously (see docs/performance-diagnosis.md
+    # Section 4). Real k6 load at higher throughput (this pass's fixes)
+    # confirmed that risk materializing as a small, real failure rate
+    # ("too many clients already", a few hundred per 50k+ requests --
+    # still under the 1% threshold, but trending toward it as throughput
+    # improved). Raising max_connections to 200 (safely above the 160
+    # worst-case ceiling, with headroom for psql/admin connections) is
+    # the correct side of that already-identified tradeoff to fix now
+    # that it's observable, not a new, unreasoned bump -- Postgres has
+    # ample memory headroom for this (shared_buffers/connection overhead
+    # is a small fraction of the 7.5GB available).
+    command: postgres -c shared_buffers=256MB -c effective_cache_size=768MB -c max_connections=200
 
   app:
     build: .
@@ -42,7 +66,7 @@ services:
     # app/db/session.py), gives real additional concurrency headroom
     # instead of forcing everything through one process's pool and GIL.
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4"
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --log-level warning"
 
 volumes:
   postgres_data:

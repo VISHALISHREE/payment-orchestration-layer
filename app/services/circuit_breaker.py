@@ -131,6 +131,7 @@ class CircuitBreakerService:
         failure_count: int,
         circuit_state: str,
         p95_latency_ms: int | None,
+        commit: bool = True,
     ) -> GatewayHealthMetric:
         row = GatewayHealthMetric(
             gateway=gateway,
@@ -142,7 +143,14 @@ class CircuitBreakerService:
             circuit_state=circuit_state,
         )
         session.add(row)
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            # Caller takes responsibility for committing (see
+            # record_success/record_failure's `commit` parameter docstring)
+            # -- still flushed, so this row and its generated id/recorded_at
+            # are visible to the rest of the caller's same transaction.
+            session.flush()
         return row
 
     def get_latest_metrics(
@@ -206,7 +214,13 @@ class CircuitBreakerService:
         return True
 
     def record_success(
-        self, session: Session, gateway: str, latency_ms: int | None = None, payment_method: str | None = None
+        self,
+        session: Session,
+        gateway: str,
+        latency_ms: int | None = None,
+        payment_method: str | None = None,
+        *,
+        commit: bool = True,
     ) -> CircuitState:
         """Call for CONFIRMED_SUCCESS or CONFIRMED_FAILURE outcomes only
         -- see module docstring. Always results in CLOSED: a coherent
@@ -214,6 +228,15 @@ class CircuitBreakerService:
         resets the failure streak, including resolving a HALF_OPEN test.
         Writes to the (gateway, payment_method) bucket if payment_method is
         given, else the aggregate bucket.
+
+        `commit=False` (see docs/performance-diagnosis-p95.md): lets a
+        caller batch this write into the SAME commit as other writes it's
+        about to make in the same request (e.g. the final state transition
+        and idempotency resolution) -- fewer separate fsyncs under load,
+        with no change in what ends up durably persisted once the caller's
+        own final commit happens. The caller is responsible for committing;
+        this method still flushes, so the row is visible within the same
+        session immediately.
         """
         previous = self._latest_row(session, gateway, payment_method)
         self._insert(
@@ -222,15 +245,19 @@ class CircuitBreakerService:
             failure_count=0,
             circuit_state=CLOSED,
             p95_latency_ms=latency_ms if latency_ms is not None else (previous.p95_latency_ms if previous else None),
+            commit=commit,
         )
         return CircuitState(CLOSED, 0, None)
 
-    def record_failure(self, session: Session, gateway: str, payment_method: str | None = None) -> CircuitState:
+    def record_failure(
+        self, session: Session, gateway: str, payment_method: str | None = None, *, commit: bool = True
+    ) -> CircuitState:
         """Call ONLY for an outcome where the gateway did NOT give a
         clean, confirmed answer (pending/ambiguous/unrecognized) -- NEVER
         for a confirmed business decline. See module docstring. Writes to
         the (gateway, payment_method) bucket if payment_method is given,
-        else the aggregate bucket.
+        else the aggregate bucket. `commit` -- see record_success's
+        docstring.
         """
         previous = self._latest_row(session, gateway, payment_method)
         config = self._config(session, gateway)
@@ -242,7 +269,7 @@ class CircuitBreakerService:
             # over), per PDF A3.3: "Test request fails -> OPEN (reset timeout)".
             new_row = self._insert(
                 session, gateway, payment_method=payment_method, success_count=0, failure_count=1,
-                circuit_state=OPEN, p95_latency_ms=previous.p95_latency_ms,
+                circuit_state=OPEN, p95_latency_ms=previous.p95_latency_ms, commit=commit,
             )
             return CircuitState(OPEN, 1, _as_utc(new_row.recorded_at))
 
@@ -250,7 +277,7 @@ class CircuitBreakerService:
         next_state = OPEN if new_failures >= threshold else CLOSED
         new_row = self._insert(
             session, gateway, payment_method=payment_method, success_count=0, failure_count=new_failures,
-            circuit_state=next_state, p95_latency_ms=previous.p95_latency_ms if previous else None,
+            circuit_state=next_state, p95_latency_ms=previous.p95_latency_ms if previous else None, commit=commit,
         )
         return CircuitState(
             next_state, new_failures, _as_utc(new_row.recorded_at) if next_state == OPEN else None

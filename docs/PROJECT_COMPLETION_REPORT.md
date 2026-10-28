@@ -6,6 +6,16 @@ implementation, tests, and benchmark results as verified in this pass —
 see `docs/PROJECT_COMPLETION_STATUS.md` for the full requirement-by-
 requirement checklist this report is a narrative summary of.
 
+**Update:** Sections 4 and 8 below describe the state when Docker/k6 were
+unavailable in this session. A later session had real Docker + k6 access
+and ran the exact benchmark this report's Section 8 lists as a remaining
+step — see `docs/performance-diagnosis-p95.md` for that full
+investigation. Short version: the connection-pool bug this report fixed
+is confirmed eliminated (failure rate target met, 0.00%); the p95 target
+is still not met (1.14s vs the <1000ms target) after four further
+verified fixes, with the remaining gap confirmed CPU-bound in the
+application process itself, not the database.
+
 ## 1. What was wrong, and what was fixed in this pass
 
 Two things brought me into this pass:
