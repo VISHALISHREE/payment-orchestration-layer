@@ -264,3 +264,17 @@ by this container's own, correctly-configured security posture) or a
 larger, riskier ORM-to-raw-SQL rewrite that was judged not safe to
 attempt without it, given the time available. This is reported as an
 honest, evidenced limitation, not claimed as resolved.
+
+## 9. Side effect of this investigation, disclosed
+
+Running six real k6 benchmarks (several 40-second sanity checks, three
+full 5-minute runs) against the live Docker Compose stack left
+**~100,000 transaction rows and 2 diagnostic merchants** in the
+`postgres_data` Docker volume. Unlike the LOCAL-Postgres residue
+disclosed in `docs/performance-benchmarks.md` Section 3 (a real,
+persistent development database other work might rely on), this lives
+entirely inside a Docker-managed named volume on this machine, outside
+the git repository -- `docker compose down -v` resets it completely with
+no effect on anything else. Left as-is (not reset) so the counts above
+and anyone inspecting the running containers can corroborate these
+results directly; mentioned here so it isn't a surprise.
