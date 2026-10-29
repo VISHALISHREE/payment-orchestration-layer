@@ -47,6 +47,7 @@ from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
 from app.models.processed_webhook_event import ProcessedWebhookEvent
 from app.models.transaction import Transaction
+from app.models.webhook_queue import WebhookQueue
 from app.schemas.webhook import WebhookPayload
 from app.services.state_machine import TransactionStateMachine
 from app.webhooks.signatures import verify_payu, verify_razorpay, verify_stripe, verify_upi
@@ -82,92 +83,112 @@ def _verify_signature(gateway: str, raw_body: bytes, payload_dict: dict, headers
     return verify_payu(fields, headers.get("X-PayU-Signature", ""), secret)
 
 
-async def _handle_webhook(gateway: str, request: Request, db: Session) -> JSONResponse:
+async def _handle_webhook(
+    gateway: str,
+    request: Request,
+    db: Session,
+) -> JSONResponse:
     raw_body = await request.body()
 
-    try:
-        payload_dict = json.loads(raw_body)
-    except json.JSONDecodeError:
-        return error_response(400, "INVALID_WEBHOOK_PAYLOAD", "Request body is not valid JSON.")
+    # Parse the JSON required for PayU signature verification.
+    # Other gateways verify their signatures directly against raw bytes.
+    payload_dict = None
 
-    # Signature verification happens FIRST, against the raw bytes, before
-    # any further processing -- see module docstring.
-    if not _verify_signature(gateway, raw_body, payload_dict, request.headers):
-        return error_response(401, "INVALID_WEBHOOK_SIGNATURE", "Webhook signature verification failed.")
+    if gateway == "payu":
+        try:
+            payload_dict = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return error_response(
+                400,
+                "INVALID_WEBHOOK_PAYLOAD",
+                "Request body is not valid JSON.",
+            )
+
+        if not isinstance(payload_dict, dict):
+            return error_response(
+                400,
+                "INVALID_WEBHOOK_PAYLOAD",
+                "Webhook payload must be a JSON object.",
+            )
+
+    if gateway != "payu":
+        payload_for_signature = {}
+    else:
+        payload_for_signature = payload_dict
+
+    if not _verify_signature(
+        gateway,
+        raw_body,
+        payload_for_signature,
+        request.headers,
+    ):
+        return error_response(
+            401,
+            "INVALID_WEBHOOK_SIGNATURE",
+            "Webhook signature verification failed.",
+        )
+
+    # Parse only after signature verification for non-PayU gateways.
+    if payload_dict is None:
+        try:
+            payload_dict = json.loads(raw_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return error_response(
+                400,
+                "INVALID_WEBHOOK_PAYLOAD",
+                "Request body is not valid JSON.",
+            )
+
+    if not isinstance(payload_dict, dict):
+        return error_response(
+            400,
+            "INVALID_WEBHOOK_PAYLOAD",
+            "Webhook payload must be a JSON object.",
+        )
 
     try:
         payload = WebhookPayload.model_validate(payload_dict)
     except Exception:
-        return error_response(422, "INVALID_WEBHOOK_PAYLOAD", "Webhook payload failed schema validation.")
-
-    txn = db.execute(
-        select(Transaction).where(Transaction.gateway_reference == payload.gateway_reference)
-    ).scalar_one_or_none()
-
-    # Deduplication: atomic, with transaction_id already resolved (the
-    # table is append-only -- see module docstring for why this can't be
-    # backfilled later via UPDATE).
-    payload_hash = hashlib.sha256(raw_body).hexdigest()
-    insert_stmt = (
-        pg_insert(ProcessedWebhookEvent)
-        .values(
-            event_id=payload.event_id,
-            gateway=gateway,
-            event_type=payload.event_type,
-            payload_hash=payload_hash,
-            transaction_id=txn.id if txn else None,
-        )
-        .on_conflict_do_nothing(index_elements=["gateway", "event_id"])
-        .returning(ProcessedWebhookEvent.event_id)
-    )
-    won_insert = db.execute(insert_stmt).first() is not None
-    db.commit()
-    if not won_insert:
-        # Already processed -- acknowledge, do NOT reprocess (PDF A5.4).
-        return JSONResponse(status_code=200, content={"status": "duplicate_ignored"})
-
-    if txn is None:
-        return JSONResponse(status_code=200, content={"status": "acknowledged_no_matching_transaction"})
-
-    # Amount/currency cross-check -- the direct fix for this project's own
-    # C4 "Webhook Replay Fraud" case study (a validly-signed webhook for a
-    # DIFFERENT, smaller payment must not be trusted to confirm THIS
-    # transaction just because the signature itself checks out).
-    if payload.amount_paise != txn.amount_paise or payload.currency != txn.currency:
         return error_response(
-            401, "WEBHOOK_AMOUNT_MISMATCH",
-            "Webhook amount/currency does not match the transaction's expected values.",
-            details={
-                "expected_amount_paise": txn.amount_paise, "received_amount_paise": payload.amount_paise,
-                "expected_currency": txn.currency, "received_currency": payload.currency,
-            },
+            422,
+            "INVALID_WEBHOOK_PAYLOAD",
+            "Webhook payload failed schema validation.",
         )
 
-    event = EVENT_TYPE_TO_STATE_EVENT.get(payload.event_type)
-    if event is None:
-        return JSONResponse(status_code=200, content={"status": "acknowledged_unrecognized_event_type"})
-
+    # Record the verified event for asynchronous processing.
     try:
-        txn = state_machine.transition(
-            db, txn.id, event,
-            gateway_reference=payload.gateway_reference,
-            gateway_response=redact_gateway_response(
-                {"source": "webhook", "gateway": gateway, "event_type": payload.event_type}
+        queue_item = WebhookQueue(
+            gateway=gateway,
+            event_id=payload.event_id,
+            payload=payload.model_dump(mode="json"),
+            signature=(
+                request.headers.get("X-Razorpay-Signature", "")
+                if gateway == "razorpay"
+                else request.headers.get("Stripe-Signature", "")
+                if gateway == "stripe"
+                else request.headers.get("X-PayU-Signature", "")
+                if gateway == "payu"
+                else request.headers.get("X-UPI-Signature", "")
             ),
-            created_by=f"webhook:{gateway}",
+            status="PENDING",
         )
-    except InvalidStateTransitionException:
-        # Duplicate/out-of-order webhook arriving after the transaction
-        # already resolved another way (FS-02/FS-06) -- already logged as
-        # REJECTED_TRANSITION by the state machine itself. Acknowledged,
-        # not an error.
-        return JSONResponse(status_code=200, content={"status": "acknowledged_no_op_invalid_transition"})
+
+        db.add(queue_item)
+        db.commit()
+        db.refresh(queue_item)
+
+    except Exception:
+        db.rollback()
+        raise
 
     return JSONResponse(
         status_code=200,
-        content={"status": "processed", "transaction_id": str(txn.id), "new_state": txn.state},
+        content={
+            "status": "queued",
+            "event_id": payload.event_id,
+            "queue_id": queue_item.id,
+        },
     )
-
 
 @router.post("/razorpay")
 async def razorpay_webhook(request: Request, db: Session = Depends(get_db)) -> JSONResponse:

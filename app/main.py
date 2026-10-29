@@ -1,3 +1,14 @@
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+
+from app.db.session import SessionLocal
+from app.services.webhook_queue import (
+    claim_next_webhook,
+    mark_webhook_failed,
+    process_claimed_webhook,
+)
+
 from fastapi import FastAPI, Request
 
 from app.api.analytics import router as analytics_router
@@ -10,8 +21,94 @@ from app.api.webhooks import router as webhooks_router
 from app.core.errors import error_response
 from app.core.exceptions import AuthenticationError, InvalidStateTransitionException, TransactionNotFoundError
 
+logger = logging.getLogger(__name__)
+
+
+def process_one_queued_webhook() -> bool:
+    """Claim and process one queued webhook.
+
+    Returns True when an item was claimed, otherwise False.
+    """
+    with SessionLocal() as db:
+        item = claim_next_webhook(db)
+
+        if item is None:
+            return False
+
+        webhook_id = item.id
+
+        try:
+            process_claimed_webhook(db, webhook_id)
+        except Exception:
+            logger.exception(
+                "Webhook processing failed for queue item %s",
+                webhook_id,
+            )
+
+            try:
+                mark_webhook_failed(
+                    db,
+                    webhook_id,
+                    "Unexpected error during webhook processing.",
+                )
+            except Exception:
+                logger.exception(
+                    "Could not record failure for webhook queue item %s",
+                    webhook_id,
+                )
+
+        return True
+
+
+async def webhook_worker() -> None:
+    """Poll PostgreSQL and process queued webhooks continuously."""
+    while True:
+        try:
+            processed = await asyncio.to_thread(
+                process_one_queued_webhook
+            )
+
+            if not processed:
+                await asyncio.sleep(1)
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception:
+            logger.exception("Webhook worker iteration failed")
+            await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Start the webhook worker with the API and stop it on shutdown."""
+    worker_task = asyncio.create_task(webhook_worker())
+    logger.info("Webhook background worker started")
+
+    try:
+        yield
+    finally:
+        logger.info("Stopping webhook background worker")
+        worker_task.cancel()
+
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+    try:
+        yield
+    finally:
+        worker_task.cancel()
+
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
 app = FastAPI(
     title="Payment Orchestration Layer",
+    lifespan=lifespan,
     version="0.1.0",
     description=(
         "Multi-gateway payment orchestration back-end (PDF 493556A, ZeTheta "

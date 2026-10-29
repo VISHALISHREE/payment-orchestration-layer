@@ -10,6 +10,7 @@ from app.models.refund import Refund
 from app.models.routing_config import RoutingConfig
 from app.models.transaction import Transaction
 from app.models.transaction_state_log import TransactionStateLog
+from app.models.webhook_queue import WebhookQueue
 
 __all__ = [
     "Base",

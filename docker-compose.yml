@@ -66,7 +66,6 @@ services:
     # app/db/session.py), gives real additional concurrency headroom
     # instead of forcing everything through one process's pool and GIL.
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --log-level warning"
-
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --log-level info"
 volumes:
   postgres_data:
