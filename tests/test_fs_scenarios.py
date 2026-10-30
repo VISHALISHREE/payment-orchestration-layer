@@ -33,6 +33,18 @@ import uuid
 import pytest
 from sqlalchemy import select, update
 
+from app.services.webhook_queue import claim_next_webhook, process_claimed_webhook
+
+def process_next_queued_webhook(db_session):
+    item = claim_next_webhook(db_session)
+    assert item is not None, "Expected a queued webhook"
+
+    webhook_id = item.id
+    process_claimed_webhook(db_session, webhook_id)
+
+    db_session.refresh(item)
+    return item
+
 from app.core.config import WEBHOOK_SECRETS
 from app.gateways import MOCK_ADAPTERS, OutcomeCategory
 from app.gateways.base import MockControl, PaymentRequest as GatewayPaymentRequest
@@ -129,32 +141,51 @@ def test_fs01_gateway_timeout_during_authorisation(client, db_session, merchant)
 
 def test_fs02_duplicate_webhook_delivery(client, db_session, make_transaction):
     ref = "mock_razorpay_" + uuid.uuid4().hex[:12]
-    txn = make_transaction(state="AUTH_INITIATED", gateway="razorpay", gateway_reference=ref, amount_paise=10000)
+    txn = make_transaction(
+        state="AUTH_INITIATED",
+        gateway="razorpay",
+        gateway_reference=ref,
+        amount_paise=10000,
+    )
+
     payload = {
-        "event_id": "evt_fs02_" + uuid.uuid4().hex, "event_type": "payment.authorized",
-        "gateway_reference": ref, "amount_paise": 10000, "currency": "INR",
+        "event_id": "evt_fs02_" + uuid.uuid4().hex,
+        "event_type": "payment.authorized",
+        "gateway_reference": ref,
+        "amount_paise": 10000,
+        "currency": "INR",
     }
+
     body, headers = _sign_razorpay_webhook(payload)
 
     first = client.post("/api/v1/webhooks/razorpay", content=body, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["status"] == "queued"
+
+    process_next_queued_webhook(db_session)
+
     second = client.post("/api/v1/webhooks/razorpay", content=body, headers=headers)
     third = client.post("/api/v1/webhooks/razorpay", content=body, headers=headers)
 
-    assert [r.status_code for r in (first, second, third)] == [200, 200, 200]
-    assert first.json()["status"] == "processed"
-    assert second.json()["status"] == "duplicate_ignored"
-    assert third.json()["status"] == "duplicate_ignored"
+    assert second.status_code == 200
+    assert third.status_code == 200
+    assert second.json()["status"] == "queued"
+    assert third.json()["status"] == "queued"
+
+    process_next_queued_webhook(db_session)
+    process_next_queued_webhook(db_session)
 
     db_session.refresh(txn)
-    assert txn.state == "AUTHORISED"  # exactly one transition, not three
+    assert txn.state == "AUTHORISED"
+
     authorised_logs = db_session.execute(
         select(TransactionStateLog).where(
-            TransactionStateLog.transaction_id == txn.id, TransactionStateLog.event == "AUTHORISED"
+            TransactionStateLog.transaction_id == txn.id,
+            TransactionStateLog.event == "AUTHORISED",
         )
     ).scalars().all()
+
     assert len(authorised_logs) == 1
-
-
 # ---------------------------------------------------------------------------
 # FS-03: Double Submit by Customer
 # ---------------------------------------------------------------------------
@@ -260,37 +291,58 @@ def test_fs06_webhook_arrives_before_api_response_then_late_duplicate_is_rejecte
     client, db_session, make_transaction
 ):
     ref = "mock_razorpay_" + uuid.uuid4().hex[:12]
-    txn = make_transaction(state="AUTH_INITIATED", gateway="razorpay", gateway_reference=ref, amount_paise=10000)
 
-    # The webhook "wins the race" and arrives first.
+    txn = make_transaction(
+        state="AUTH_INITIATED",
+        gateway="razorpay",
+        gateway_reference=ref,
+        amount_paise=10000,
+    )
+
     payload = {
-        "event_id": "evt_fs06_" + uuid.uuid4().hex, "event_type": "payment.authorized",
-        "gateway_reference": ref, "amount_paise": 10000, "currency": "INR",
+        "event_id": "evt_fs06_" + uuid.uuid4().hex,
+        "event_type": "payment.authorized",
+        "gateway_reference": ref,
+        "amount_paise": 10000,
+        "currency": "INR",
     }
+
     body, headers = _sign_razorpay_webhook(payload)
-    webhook_resp = client.post("/api/v1/webhooks/razorpay", content=body, headers=headers)
+
+    webhook_resp = client.post(
+        "/api/v1/webhooks/razorpay",
+        content=body,
+        headers=headers,
+    )
+
     assert webhook_resp.status_code == 200
-    assert webhook_resp.json()["status"] == "processed"
+    assert webhook_resp.json()["status"] == "queued"
+
+    process_next_queued_webhook(db_session)
 
     db_session.refresh(txn)
     assert txn.state == "AUTHORISED"
 
-    # The "late" synchronous API-side attempt to apply the same outcome
-    # now arrives -- the state machine rejects the duplicate gracefully
-    # (no error surfaced, no double processing), exactly per FS-06.
     from app.core.exceptions import InvalidStateTransitionException
 
     with pytest.raises(InvalidStateTransitionException):
-        state_machine.transition(db_session, txn.id, "AUTHORISED", created_by="late-api-response")
+        state_machine.transition(
+            db_session,
+            txn.id,
+            "AUTHORISED",
+            created_by="late-api-response",
+        )
 
     db_session.refresh(txn)
-    assert txn.state == "AUTHORISED"  # unchanged, not corrupted
+    assert txn.state == "AUTHORISED"
 
     rejected = db_session.execute(
         select(TransactionStateLog).where(
-            TransactionStateLog.transaction_id == txn.id, TransactionStateLog.event == "REJECTED_TRANSITION"
+            TransactionStateLog.transaction_id == txn.id,
+            TransactionStateLog.event == "REJECTED_TRANSITION",
         )
     ).scalars().all()
+
     assert len(rejected) == 1
 
 

@@ -159,7 +159,12 @@ class TransactionStateMachine:
                 created_by=created_by,
             )
             session.add(rejection_log)
-            session.commit()
+
+            if commit:
+                session.commit()
+            else:
+                session.flush()
+
             raise InvalidStateTransitionException(
                 transaction_id=transaction_id,
                 from_state=from_state,
