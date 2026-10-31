@@ -157,3 +157,36 @@ Compose + k6 stack (not estimates):
   (attempted, blocked by this container's own non-root security
   hardening) or a larger ORM-to-raw-SQL rewrite judged too risky to
   attempt without that evidence.
+
+## Final verification and webhook queue implementation (October 2026)
+
+### Asynchronous webhook processing
+
+* Replaced synchronous webhook processing with a persistent PostgreSQL-backed `webhook_queue`.
+* Webhook endpoints verify signatures, validate incoming payloads, store events in the queue, and return an HTTP 200 queued response.
+* Implemented a background worker that claims queued events using PostgreSQL `FOR UPDATE SKIP LOCKED`.
+* Added transaction and payment-detail validation before applying state transitions.
+* Implemented duplicate-event protection using processed webhook event records.
+* Added retry handling with exponential backoff and a maximum retry limit.
+* Events that exhaust their retries or fail validation are moved to the dead-letter queue (DLQ).
+* Updated webhook API and failure-scenario tests to cover the asynchronous workflow.
+
+### Final verification results
+
+* **Test suite:** 311 passed, 1 skipped, 0 failed.
+* **Code coverage:** 91%, exceeding the required 80%.
+* **API endpoints:** 23 registered endpoints.
+* **Docker startup:** 26.82 seconds, meeting the 60-second target.
+* **Database:** PostgreSQL container reached healthy status.
+* **Health check:** API health endpoint returned HTTP 200.
+
+### Final performance benchmark
+
+Final real Docker Compose + k6 benchmark results:
+
+* **Throughput:** 211.8 requests/second (target: 100 requests/second).
+* **Failure rate:** 0.00% when rounded to two decimal places.
+* **p95 latency:** 1.14 seconds (target: below 1 second).
+
+The throughput and failure-rate targets were met. The p95 latency target remains unmet by approximately 140 milliseconds. This limitation is documented in `docs/performance-diagnosis-p95.md`; no claim is made that all performance targets were achieved.
+
