@@ -8,7 +8,7 @@ SQLAlchemy + Alembic.
 
 This README is the primary entry point. It assumes nothing is running yet.
 
-## Explanation:
+## Explanation
 
 A customer's payment goes through this orchestration layer instead of
 talking to one gateway directly. The layer scores all healthy gateways
