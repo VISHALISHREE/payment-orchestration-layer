@@ -242,3 +242,59 @@ def test_half_open_gateway_as_sole_candidate_is_still_selected(db_session, txn_i
 
     winner = router.select(db_session, txn_id, payment_method="card")
     assert winner.gateway == "razorpay"
+
+
+# ---------------------------------------------------------------------------
+# 7. `exclude` -- the mechanism cross-gateway failover (app/api/payments.py)
+#    relies on to guarantee a gateway already tried this request can never
+#    be re-selected.
+# ---------------------------------------------------------------------------
+
+
+def test_exclude_removes_the_named_gateway_even_though_it_would_otherwise_win(db_session, txn_id):
+    # Unrestricted routing normally selects UPI (test #1 above) -- excluding
+    # it must fall through to the next-best candidate, never raise, and
+    # never record UPI in gateway_routes for THIS call.
+    winner = router.select(db_session, txn_id, payment_method=None, exclude=frozenset({"upi"}))
+    assert winner.gateway != "upi"
+
+    rows = db_session.execute(
+        select(GatewayRoute).where(GatewayRoute.transaction_id == txn_id)
+    ).scalars().all()
+    assert "upi" not in {r.gateway for r in rows}
+    assert len(rows) == 3  # razorpay, stripe, payu -- upi excluded before scoring, not just out-ranked
+
+
+def test_exclude_multiple_gateways_at_once(db_session, txn_id):
+    winner = router.select(
+        db_session, txn_id, payment_method=None, exclude=frozenset({"upi", "razorpay", "stripe"})
+    )
+    assert winner.gateway == "payu"  # the only remaining enabled candidate
+
+
+def test_exclude_down_to_zero_candidates_raises_no_available_gateway(db_session, txn_id):
+    with pytest.raises(NoAvailableGatewayError):
+        router.select(
+            db_session, txn_id, payment_method=None,
+            exclude=frozenset({"razorpay", "stripe", "payu", "upi"}),
+        )
+
+
+def test_exclude_combines_with_existing_disabled_and_circuit_open_filtering(db_session, txn_id):
+    # exclude is just one more pre-scoring filter -- disabled gateways and
+    # open-circuit gateways are still removed exactly as before, on top of
+    # whatever `exclude` removes.
+    db_session.get(GatewayConfig, "payu").enabled = False
+    db_session.flush()
+    config = db_session.get(GatewayConfig, "stripe")
+    for _ in range(config.circuit_breaker_failure_threshold):
+        cb.record_failure(db_session, "stripe")
+
+    # Candidates before exclude: razorpay, upi (stripe circuit-open, payu disabled).
+    winner = router.select(db_session, txn_id, payment_method=None, exclude=frozenset({"upi"}))
+    assert winner.gateway == "razorpay"
+
+    rows = db_session.execute(
+        select(GatewayRoute).where(GatewayRoute.transaction_id == txn_id)
+    ).scalars().all()
+    assert {r.gateway for r in rows} == {"razorpay"}

@@ -93,6 +93,37 @@ def test_decline_is_confirmed_failure_not_safe_to_retry_by_default(adapter):
     assert result.gateway_reference is not None  # the gateway did create a record of the attempt
 
 
+@pytest.mark.parametrize("adapter", ALL_ADAPTERS, ids=lambda a: a.name)
+def test_mock_only_retryable_decline_scenario_sets_safe_to_retry(adapter):
+    """`decline_retryable_mock_only` is the ONE named, explicitly mock-only
+    scenario that opts into RetrySafety.SAFE_TO_RETRY -- it exists solely
+    to drive app/api/payments.py's cross-gateway failover orchestration in
+    tests, and is NOT evidence about any real provider (see
+    MockControl's and this response value's own docstrings in
+    app/gateways/base.py). Every adapter shares this behavior via the
+    common BaseMockGatewayAdapter._simulate() implementation.
+    """
+    request = make_request(MockControl(response="decline_retryable_mock_only"))
+    result = adapter.authorize(request)
+    assert result.category == OutcomeCategory.CONFIRMED_FAILURE
+    assert result.retry_safety == RetrySafety.SAFE_TO_RETRY
+    assert result.gateway_reference is not None
+    assert "mock" in result.detail.lower()  # the result is honest about its own limited evidentiary status
+
+
+def test_ordinary_decline_is_unaffected_by_the_new_mock_only_scenario_existing():
+    """Regression guard, stated as its own test rather than relying only
+    on test_decline_is_confirmed_failure_not_safe_to_retry_by_default
+    above: adding the mock-only scenario must not have changed the
+    ordinary "decline" branch's RetrySafety for any adapter -- requirement
+    2's "existing ordinary decline simulations MUST remain
+    NOT_SAFE_OR_UNVERIFIED."
+    """
+    for adapter in ALL_ADAPTERS:
+        result = adapter.authorize(make_request(MockControl(response="decline")))
+        assert result.retry_safety == RetrySafety.NOT_SAFE_OR_UNVERIFIED, adapter.name
+
+
 # ---------------------------------------------------------------------------
 # 4. X-Mock-Response: timeout / server-error / rate-limit -- requirement #6:
 #    never a confirmed failure without evidence.

@@ -1,69 +1,54 @@
-"""POST /api/v1/webhooks/{razorpay,stripe,payu,upi} -- PDF Section A5.
+"""POST /api/v1/webhooks/{razorpay,stripe,payu,upi} -- PDF Section A5 and
+A8.3 (Dead Letter Queue pattern).
 
-Pipeline (PDF Section A5.2), implemented synchronously (no webhook_queue/
-DLQ in this task -- see docs for that scope note):
+Pipeline (PDF Section A5.2), durable-queue-backed, not synchronous:
 
   raw body bytes -> signature verification -> parse + validate payload
-  -> look up the transaction by gateway_reference -> deduplication
-  (atomic insert into processed_webhook_events, WITH transaction_id
-  already resolved, since that table is append-only -- no UPDATE is ever
-  possible to backfill it later, per migration 6b8f3a667d11) -> amount/
-  currency cross-check (the direct fix for this project's own C4 "Webhook
-  Replay Fraud" case study) -> map event_type to a state machine event ->
-  apply the transition, tolerating an already-resolved/out-of-order
-  transaction gracefully (FS-02 duplicate delivery, FS-06 webhook
-  before/after the synchronous API response).
+  shape -> durably enqueue into `webhook_queue` (status PENDING), commit,
+  acknowledge 200 "queued" -> [returns here; a separate process,
+  app/worker.py, claims and processes the item asynchronously -- see
+  that module and app/services/webhook_queue.py for the claim/dedup/
+  amount-cross-check/state-transition/retry/DLQ logic].
 
-Safety invariants carried over from the payments API:
+This endpoint's own job ends at "durably recorded, not yet processed" --
+everything past signature+shape validation (deduplication against
+processed_webhook_events, the amount/currency cross-check that is the
+direct fix for this project's own C4 "Webhook Replay Fraud" case study,
+mapping event_type to a state machine event, applying the transition)
+happens in app/services/webhook_queue.py's process_claimed_webhook(),
+run by app/worker.py. See docs/webhook-queue.md for the full
+architecture, retry/backoff, and DLQ design.
+
+Safety invariants that still apply at THIS layer (before the item is
+even enqueued):
 - Signature verification ALWAYS happens first, against the raw body
   bytes, before any parsing or processing -- an attacker who can't
-  produce a valid signature never reaches application logic at all.
-- A transition is only ever attempted for an event_type this project
-  explicitly recognizes; anything else is acknowledged (200, so the
-  gateway stops retrying) without ever touching application state.
-- An InvalidStateTransitionException (duplicate/out-of-order webhook
-  after the transaction already resolved another way) is caught and
-  acknowledged as a benign no-op -- the state machine's own built-in
-  REJECTED_TRANSITION logging already recorded the attempt; this is not
-  swallowing an error, it's declining to treat "already handled" as a
-  failure.
+  produce a valid signature never reaches application logic, and nothing
+  unverified is ever written to webhook_queue.
+- The queue insert is durably committed (`db.commit()`) BEFORE the 200
+  acknowledgement is returned -- a crash after acknowledging but before
+  committing can never happen; a crash before the commit means the
+  gateway never got a 200 and will redeliver, which is the correct
+  at-least-once behavior this project's own deduplication (in
+  process_claimed_webhook) already handles.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import WEBHOOK_SECRETS
 from app.core.errors import error_response
-from app.core.exceptions import InvalidStateTransitionException
-from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
-from app.models.processed_webhook_event import ProcessedWebhookEvent
-from app.models.transaction import Transaction
 from app.models.webhook_queue import WebhookQueue
 from app.schemas.webhook import WebhookPayload
-from app.services.state_machine import TransactionStateMachine
 from app.webhooks.signatures import verify_payu, verify_razorpay, verify_stripe, verify_upi
 
 router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
-
-state_machine = TransactionStateMachine()
-
-# event_type -> state machine event. Anything not listed here is
-# acknowledged without any transition attempt (see module docstring).
-EVENT_TYPE_TO_STATE_EVENT: dict[str, str] = {
-    "payment.authorized": "AUTHORISED",
-    "payment.captured": "CAPTURED",
-    "payment.failed": "AUTH_FAILED",
-    "payment.refunded": "REFUNDED",
-}
 
 _VALID_GATEWAYS = ("razorpay", "stripe", "payu", "upi")
 

@@ -74,18 +74,60 @@ class RetrySafety(str, Enum):
     NOT_SAFE_OR_UNVERIFIED = "not_safe_or_unverified"
 
 
+# Condition 3 of docs/payment-outcome-design-proposal.md Section 2.0: a
+# confirmed decline must also be consistent with this project's own
+# idempotency protections AND the specific provider's documented retry
+# behavior before an automatic failover attempt is permitted on it --
+# being classified RetrySafety.SAFE_TO_RETRY (condition 2) is necessary
+# but NOT sufficient on its own. This is a SEPARATE, independently
+# enforced gate, keyed on the gateway that just produced the decline
+# (never the candidate being failed over TO, which goes through ordinary
+# routing regardless of this set).
+#
+# PayU is deliberately excluded: docs/provider-behavior-research.md
+# Section 7 item 2 flags that PayU's behavior when a txnid from a failed
+# attempt is reused has never been confirmed against PayU's own
+# documentation. Until that gap is independently closed, a PayU decline
+# cannot satisfy condition 3 -- regardless of how clean the decline looks,
+# and regardless of what RetrySafety value is attached to it (including
+# the mock-only test scenario below, which exists only to exercise the
+# orchestration mechanism, not to assert anything about PayU specifically).
+#
+# Razorpay/Stripe/UPI's own real-world retry/idempotency behavior has NOT
+# been independently verified either -- their presence here only means
+# no SPECIFIC documented gap like PayU's has been identified blocking
+# them. No real adapter decline currently sets SAFE_TO_RETRY (see
+# DECLINE_STATUS handling below), so this set has no effect on any real
+# gateway outcome today; it only governs whether the mock-only test
+# scenario is allowed to drive a failover for a given gateway name.
+FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS: frozenset[str] = frozenset({"razorpay", "stripe", "upi"})
+
+
 @dataclass(frozen=True)
 class MockControl:
     """The adapter-level equivalent of one call's `X-Mock-*` headers
     (PDF Section B4.3).
 
     `response` recognizes: "success", "decline", "timeout", "server-error",
-    "rate-limit". Anything else (including None with no gateway_down) is
-    treated as "success" by default -- EXCEPT a non-empty, unrecognized
-    string, which deliberately falls through to
-    `OutcomeCategory.UNRECOGNIZED_PROVIDER_RESPONSE` (see
+    "rate-limit", "decline_retryable_mock_only". Anything else (including
+    None with no gateway_down) is treated as "success" by default --
+    EXCEPT a non-empty, unrecognized string, which deliberately falls
+    through to `OutcomeCategory.UNRECOGNIZED_PROVIDER_RESPONSE` (see
     `BaseMockGatewayAdapter._simulate`) rather than silently defaulting to
     success or failure.
+
+    `"decline_retryable_mock_only"` is a MOCK-ONLY test scenario, named
+    explicitly to make its limited purpose impossible to miss: it exists
+    solely to exercise the cross-gateway failover ORCHESTRATION mechanism
+    (app/api/payments.py) end-to-end in tests, by producing a
+    `CONFIRMED_FAILURE` with `RetrySafety.SAFE_TO_RETRY` on demand. It is
+    NOT evidence about any real payment gateway's actual retry safety --
+    every real adapter's ordinary "decline" response (below) continues to
+    report `RetrySafety.NOT_SAFE_OR_UNVERIFIED` unconditionally, exactly as
+    before this scenario was added. See
+    `app.gateways.base.FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS` for the
+    separate, independent gate (condition 3) that still applies on top of
+    this.
 
     `delay_ms` is applied as a real `time.sleep()` before responding --
     this is the mechanism for testing an orchestrator's own client-side
@@ -263,6 +305,26 @@ class BaseMockGatewayAdapter:
                     "reason has not been individually verified as safe to "
                     "retry -- see docs/payment-outcome-design-proposal.md "
                     "Section 2.0, condition 2."
+                ),
+            )
+
+        if response == "decline_retryable_mock_only":
+            # MOCK-ONLY -- see MockControl's docstring above. Deliberately
+            # the ONLY place in this entire codebase that ever sets
+            # RetrySafety.SAFE_TO_RETRY; every real decline path below and
+            # in every adapter subclass remains NOT_SAFE_OR_UNVERIFIED.
+            return GatewayResult(
+                category=OutcomeCategory.CONFIRMED_FAILURE,
+                retry_safety=RetrySafety.SAFE_TO_RETRY,
+                raw_provider_status="mock_retryable_decline_test_only",
+                gateway_reference=existing_reference or self._generate_reference(),
+                amount_paise=amount_paise,
+                detail=(
+                    "MOCK-ONLY scenario for testing the cross-gateway "
+                    "failover orchestration mechanism -- NOT proof of any "
+                    "real provider's decline-retry safety. See "
+                    "docs/payment-outcome-design-proposal.md Section 2.0 "
+                    "and app.gateways.base.FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS."
                 ),
             )
 

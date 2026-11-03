@@ -401,3 +401,21 @@ No application code, schema, or migrations were touched to produce this
 document or its updates. No real payment calls were made. No `fail()` was
 called and no retry/failover/circuit-breaker-bypass logic was implemented,
 per your instructions.
+
+## 11. Implementation status (addendum)
+
+Section 5.1's "clean decline, straightforward failover" example and
+Section 4's decision table row ("Confirmed decline... Switch gateway?
+Yes") were superseded by `docs/payment-outcome-design-proposal.md`
+Section 2.0's later, stricter three-condition gate before any
+implementation happened — being a Confirmed decline is necessary but not
+sufficient; a decline reason must also be individually verified
+`RetrySafety.SAFE_TO_RETRY`, and the provider's own retry policy must be
+independently cleared (condition 3). That refined gate is what was
+actually built in `app/api/payments.py` — see the design proposal's own
+Section 7 addendum for exactly what's implemented, what remains
+mock-only, and what is still unverified for every real provider
+(including PayU, specifically excluded). This section's original
+Section 5.1 example is left as written, as the historical record of the
+early, later-revised framing — not edited in place, consistent with this
+document's own "detailed record, not rewritten" role.
