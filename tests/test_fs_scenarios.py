@@ -9,14 +9,25 @@ be reassembled from several other files.
 
 Honesty note, read before trusting a "pass" here: four scenarios
 (FS-01, FS-04, FS-07, FS-14) describe behavior this project has
-deliberately NOT implemented, for reasons already documented elsewhere in
-this codebase -- automatic cross-gateway failover and automatic
-retry-with-backoff require a verified RetrySafety.SAFE_TO_RETRY case,
-which docs/payment-outcome-design-proposal.md concluded does not exist
-for any provider yet; connection-pool-exhaustion handling under 5x load
-is an infrastructure concern, not application code. Each of those four
-tests verifies the actual, SAFE behavior this project does provide
-(the outcome is never misclassified, nothing unsafe happens), and its
+deliberately NOT implemented for any REAL provider, for reasons already
+documented elsewhere in this codebase -- connection-pool-exhaustion
+handling under 5x load is an infrastructure concern, not application
+code; the other three all key off automatic cross-gateway failover or
+automatic retry-with-backoff requiring a decline/outcome individually
+verified RetrySafety.SAFE_TO_RETRY, which docs/payment-outcome-design-
+proposal.md concluded does not exist for any real provider yet. That
+remains true -- but the ORCHESTRATION MECHANISM for bounded automatic
+cross-gateway failover is now implemented (app/api/payments.py, see the
+design proposal's Section 7 addendum), exercised end-to-end via a
+named, explicitly MOCK-ONLY retry-safe decline scenario
+(tests/test_payment_failover.py), never via any real adapter's decline.
+FS-01 specifically is about a TIMEOUT triggering failover -- timeout is,
+and remains, one of the outcome categories that must NEVER trigger a
+failover (it's ambiguous, not a confirmed decline), so FS-01's own
+described behavior stays correctly unimplemented regardless of the new
+mechanism; see its own docstring below. Each of these four tests
+verifies the actual, SAFE behavior this project does provide (the
+outcome is never misclassified, nothing unsafe happens), and its
 docstring says explicitly what PDF-described behavior is still missing.
 This file does not claim all 15 scenarios fully match the PDF's literal
 expected behavior -- see each test's own docstring for the honest status.
@@ -108,13 +119,20 @@ def test_fs01_gateway_timeout_during_authorisation(client, db_session, merchant)
     AUTH_INITIATED for reconciliation to resolve later -- never silently
     treated as failed.
 
-    NOT implemented: automatic failover to a second gateway within the
-    same request. No decline/timeout reason has been verified
-    RetrySafety.SAFE_TO_RETRY for any provider yet (see
-    docs/payment-outcome-design-proposal.md's own conclusion) -- building
-    automatic failover ahead of that would directly violate this
-    project's non-negotiable safety rules. This is a known, deliberate
-    gap, not an oversight.
+    NOT implemented, and must never be: automatic failover to a second
+    gateway for a TIMEOUT specifically. A bounded automatic cross-gateway
+    failover mechanism now DOES exist (app/api/payments.py, see
+    docs/payment-outcome-design-proposal.md Section 7) -- but it only
+    ever triggers for a CONFIRMED_FAILURE outcome individually verified
+    RetrySafety.SAFE_TO_RETRY (no real provider's timeout/decline
+    qualifies yet; only a named, mock-only test scenario does -- see
+    tests/test_payment_failover.py). A timeout is PENDING_OR_PROCESSING,
+    not a confirmed decline -- we don't know whether a charge occurred,
+    so it is, and remains, one of the outcome categories the failover
+    mechanism explicitly refuses to act on (see
+    tests/test_payment_failover.py's own ambiguous-outcomes regression
+    guard). This is a known, deliberate, permanent gap for this specific
+    scenario, not an oversight or something the new mechanism changes.
     """
     baseline = circuit_breaker.get_state(db_session, "razorpay").consecutive_failures
 
@@ -610,13 +628,25 @@ def test_fs13_gateway_idempotency_key_collision_across_merchants(client, db_sess
 
 @pytest.mark.skip(
     reason=(
-        "FS-14 (5x load spike exhausting the DB connection pool, requiring "
-        "PgBouncer / read-replica routing / a queue decoupling webhook "
-        "ingestion from processing) is an infrastructure/deployment "
-        "concern, not application code -- not implemented in this task. "
-        "Documented here rather than silently omitted; see the Phase 8 "
-        "report for what WOULD be needed (connection pooling config in "
-        "docker-compose, a load test) to actually verify it."
+        "FS-14's expected behaviour has FOUR parts (PDF p.29): PgBouncer/"
+        "connection pooling, long-running reconciliation queries routed to "
+        "a read replica, webhook processing decoupled from ingestion via a "
+        "queue, and an internal circuit breaker on DB/cache resources. "
+        "ONE of those four is now genuinely implemented and tested: "
+        "webhook ingestion (app/api/webhooks.py) is fully decoupled from "
+        "processing via webhook_queue + app/worker.py -- see "
+        "docs/webhook-queue.md and tests/test_webhook_queue.py -- "
+        "specifically NOT built merely to claim this scenario complete; "
+        "it already existed as its own deliverable (PDF A8.3 Dead Letter "
+        "Queue), the FS-14 connection applies on top of real, separate "
+        "work. The other three (PgBouncer, read-replica routing, an "
+        "internal-resource circuit breaker) remain unimplemented "
+        "infrastructure/deployment concerns, not application code -- "
+        "still correctly skipped as a whole scenario rather than "
+        "claiming a partial pass. See docs/performance-diagnosis.md and "
+        "docs/performance-diagnosis-p95.md for the connection-pool sizing "
+        "work that WAS done (a different, already-occurring failure mode, "
+        "not a simulated 5x spike test)."
     )
 )
 def test_fs14_hot_path_database_connection_exhaustion():

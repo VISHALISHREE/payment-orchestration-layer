@@ -304,6 +304,63 @@ def test_malformed_json_body_is_400(client):
     assert resp.json()["error"]["code"] == "INVALID_WEBHOOK_PAYLOAD"
 
 
+def test_payu_malformed_json_body_is_400(client):
+    body = b"not-valid-json{{{"
+    # PayU parses the body BEFORE signature verification (its signature is
+    # computed over specific fields extracted from the parsed JSON, not
+    # the raw bytes) -- the malformed-JSON 400 fires before any signature
+    # is even checked, so the header value here is irrelevant.
+    resp = client.post(
+        "/api/v1/webhooks/payu", content=body,
+        headers={"X-PayU-Signature": "irrelevant", "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "INVALID_WEBHOOK_PAYLOAD"
+
+
+def test_payu_non_object_json_body_is_400(client):
+    body = b"42"  # valid JSON, not a JSON object
+    resp = client.post(
+        "/api/v1/webhooks/payu", content=body,
+        headers={"X-PayU-Signature": "irrelevant", "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "INVALID_WEBHOOK_PAYLOAD"
+
+
+def test_non_payu_non_object_json_body_is_400(client):
+    secret = WEBHOOK_SECRETS["razorpay"]
+    body = b"42"  # valid JSON, not a JSON object -- must still pass signature
+    # verification first (computed over the raw bytes) before this project
+    # ever inspects the parsed shape.
+    sig = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    resp = client.post(
+        "/api/v1/webhooks/razorpay", content=body,
+        headers={"X-Razorpay-Signature": sig, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "INVALID_WEBHOOK_PAYLOAD"
+
+
+def test_payload_missing_required_field_is_422(client):
+    secret = WEBHOOK_SECRETS["razorpay"]
+    # Valid JSON object, correctly signed, but missing the required
+    # amount_paise field -- caught by WebhookPayload's own schema
+    # validation, not by anything gateway-specific.
+    body = json.dumps({
+        "event_id": "evt_missing_field",
+        "event_type": "payment.authorized",
+        "gateway_reference": "mock_razorpay_x",
+    }).encode()
+    sig = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    resp = client.post(
+        "/api/v1/webhooks/razorpay", content=body,
+        headers={"X-Razorpay-Signature": sig, "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["error"]["code"] == "INVALID_WEBHOOK_PAYLOAD"
+
+
 def test_unrecognized_event_type_is_acknowledged_without_transitioning(
     client, db_session, make_transaction
 ):

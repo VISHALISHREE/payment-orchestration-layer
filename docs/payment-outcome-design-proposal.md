@@ -562,3 +562,71 @@ No real payment calls were made. No credentials were requested, printed,
 or exposed. Neither `docs/payment-outcome-handling.md` nor
 `docs/provider-behavior-research.md` was modified. Waiting for your
 review before any further action.
+
+---
+
+## 7. Implementation status (addendum — automatic cross-gateway failover)
+
+**Section 2.0's three-condition retry gate is now implemented as a
+bounded, automatic failover mechanism in `app/api/payments.py`** (branch
+`feature/payment-failover`), exactly per this document's own rules, with
+no weakening of any of them:
+
+- A `CONFIRMED_FAILURE` outcome may trigger **at most one** automatic
+  retry against a different gateway (two total authorization attempts
+  per payment-creation request, never more) — only when **all three**
+  conditions still hold: (1) confirmed no charge occurred, (2)
+  `GatewayResult.retry_safety == RetrySafety.SAFE_TO_RETRY`, and (3) the
+  declining gateway's own provider-specific retry policy is
+  independently verified safe (`app.gateways.base.FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS`).
+- **Condition 2 remains unmet for every real gateway's ordinary decline.**
+  No adapter's real decline path was changed to set `SAFE_TO_RETRY` — the
+  conclusion two paragraphs above ("no automated payment-creation retry
+  is actually authorized for any provider yet") is still literally true
+  for real provider traffic. The only path that ever produces
+  `SAFE_TO_RETRY` is a new, explicitly-named, MOCK-ONLY test scenario
+  (`X-Mock-Response: decline_retryable_mock_only`), built solely to
+  exercise the orchestration mechanism itself in automated tests — see
+  `app/gateways/base.py`'s docstring for that response value and
+  `tests/test_payment_failover.py` for the exercised scenarios. **This is
+  not evidence about any real provider's retry safety and must not be
+  read as such.**
+- **PayU is excluded from condition 3 by name**, per the still-unresolved
+  "PayU failed-txnid reuse behavior" item in this section's own
+  unresolved-questions list above — a PayU decline never fails over,
+  regardless of what `RetrySafety` it reports, including the mock-only
+  test scenario.
+- Ambiguous/pending/unrecognized outcomes (Section 2.1's decision table)
+  are **never** failover candidates — unchanged, and covered by a
+  dedicated regression-guard test.
+- No database schema or migration change was needed: the failover
+  attempt reuses the pre-existing `AUTH_FAILED -> ROUTE_SELECTED ->
+  AUTH_INITIATED` transitions and the same idempotency key/lifecycle as
+  the original attempt. One real, pre-existing schema constraint was
+  discovered along the way: `gateway_routes` has a partial unique index
+  allowing at most one `selected=True` row *ever* per transaction
+  (`ix_gateway_routes_one_selected_per_transaction`), which does not fit
+  a second, successful routing event for the same transaction. Per the
+  no-schema-changes restriction, this was not altered — the failover's
+  routing call still records every candidate it scored, with
+  `persist_as_selected=False`, and the authoritative record of which
+  gateway a failover attempt actually used is the corresponding
+  `ROUTE_SELECTED` entry in `transaction_state_log`, not a second
+  `gateway_routes` "selected" flag. See `app/services/router.py`'s
+  `select()` docstring.
+- **The PDF's "under 2 seconds" target is demonstrated for the mock,
+  in-process orchestration overhead** (a dedicated local test asserts
+  the full two-attempt chain completes in well under 2 seconds against
+  the mock adapters and a local test database). **Separately, one real
+  Docker end-to-end run was performed** against the live `app`/`worker`/
+  `postgres` Compose stack: a real HTTP request (`curl`), razorpay's
+  retry-safe mock decline followed by a UPI success, two authorization
+  attempts, final state `AUTHORISED`, HTTP 201, in **0.5588 seconds
+  total request time** (`curl -w "%{time_total}"`). This is ONE measured
+  run under that specific local condition — it demonstrates the target
+  was met under that condition. It is NOT a statistical guarantee (one
+  sample, no load, no injected latency), NOT a claim about real-provider
+  network-call performance, and NOT a claim about any real gateway's
+  retry safety (the decline was the named, mock-only test scenario, not
+  a real adapter decline). Repeated runs and/or a k6-style benchmark
+  would be needed before claiming more than this.

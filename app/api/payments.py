@@ -61,7 +61,42 @@ circuit must never be read as evidence a specific payment failed:
 CONFIRMED_SUCCESS and CONFIRMED_FAILURE both call record_success() (the
 gateway answered coherently, whichever way) -- only PENDING/AMBIGUOUS/
 UNRECOGNIZED call record_failure() (the gateway did NOT give a clean
-answer). A clean decline never counts against a gateway's health.
+answer). A clean decline never counts against a gateway's health. This
+is recorded against whichever gateway made THAT attempt -- a failover's
+second attempt records against the second gateway, never the first.
+
+Bounded cross-gateway failover (docs/payment-outcome-design-proposal.md
+Section 2.0, the three-condition retry gate): a CONFIRMED_FAILURE outcome
+may trigger ONE automatic retry against a different gateway, never more
+(MAX_AUTHORIZATION_ATTEMPTS == 2 total attempts), and only when all three
+conditions hold -- (1) confirmed no charge occurred (true by definition of
+this category), (2) `GatewayResult.retry_safety == RetrySafety.SAFE_TO_RETRY`
+(opted into explicitly, per decline reason, by the adapter -- no real
+gateway's ordinary decline sets this; only an explicitly-named mock-only
+test scenario does, see app/gateways/base.py), and (3) the declining
+gateway's own provider-specific retry policy is independently verified
+safe (`FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS` -- PayU is excluded there
+until its txnid-reuse semantics are confirmed). The failover attempt
+reuses the SAME transaction and the SAME idempotency key/lifecycle --
+never a new one -- via the existing AUTH_FAILED -> ROUTE_SELECTED ->
+AUTH_INITIATED transitions (already present in TRANSITIONS before this
+feature; simply unused by this endpoint until now), with the already-
+tried gateway(s) passed to GatewayRouter.select()'s `exclude` parameter
+so the same gateway can never be re-selected. The failover's routing
+call still scores and records every candidate it considered to
+gateway_routes (full transparency), but passes `persist_as_selected=False`
+-- gateway_routes' pre-existing unique index allows only one selected=True
+row EVER per transaction, so the failover's actual winner is recorded
+authoritatively in transaction_state_log's ROUTE_SELECTED event instead
+(see GatewayRouter.select()'s docstring). Any outcome other than a
+condition-(1)-(2)-(3)-satisfying CONFIRMED_FAILURE -- including every
+PENDING/AMBIGUOUS/UNRECOGNIZED category -- is NEVER a failover candidate:
+we don't know whether a charge occurred for those, and attempting a
+second gateway on top of that uncertainty is exactly how a duplicate
+charge happens (the design doc's own "Diwali Sale Double Charge" case
+study). No gateway with no eligible next candidate (NoAvailableGatewayError
+from the failover `select()` call) falls back to the ordinary terminal
+AUTH_FAILED handling -- clean, not a crash.
 
 Performance pass (docs/performance-diagnosis-p95.md): the three
 post-gateway writes for a CONFIRMED outcome (circuit breaker record,
@@ -92,7 +127,7 @@ from app.core.errors import error_response
 from app.core.exceptions import IdempotencyKeyConflictError, IdempotencyKeyInProgressError
 from app.core.redaction import redact_gateway_response
 from app.db.session import get_db
-from app.gateways import MOCK_ADAPTERS, OutcomeCategory
+from app.gateways import FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS, MOCK_ADAPTERS, OutcomeCategory, RetrySafety
 from app.gateways.base import MockControl
 from app.gateways.base import PaymentRequest as GatewayPaymentRequest
 from app.models.merchant import Merchant
@@ -109,6 +144,12 @@ state_machine = TransactionStateMachine()
 idempotency_service = IdempotencyService()
 circuit_breaker = CircuitBreakerService()
 gateway_router = GatewayRouter(circuit_breaker)
+
+# Total authorization attempts permitted per payment-creation request,
+# including the first (non-failover) attempt -- i.e. at most ONE
+# automatic failover retry. See module docstring's "Bounded cross-gateway
+# failover" section for the full eligibility gate.
+MAX_AUTHORIZATION_ATTEMPTS = 2
 
 
 def _business_request_data(body: PaymentCreateRequest) -> dict[str, Any]:
@@ -151,7 +192,15 @@ def create_payment(
     mock_response: str | None = Header(None, alias="X-Mock-Response"),
     mock_delay_ms: int = Header(0, alias="X-Mock-Delay-Ms"),
     mock_gateway_down: bool = Header(False, alias="X-Mock-Gateway-Down"),
+    mock_failover_response: str | None = Header(None, alias="X-Mock-Failover-Response"),
 ) -> JSONResponse:
+    # Test-harness-only (PDF B4.3 style) escape hatch: if present, this
+    # overrides `X-Mock-Response` for the SECOND (failover) attempt only,
+    # so a test can deterministically script "gateway A declines safely,
+    # gateway B succeeds" -- two different outcomes in one request -- not
+    # something a single shared mock header could express on its own.
+    # Absent, every attempt in this request behaves exactly as before
+    # this feature existed (all attempts share the same mock control).
     mock = MockControl(response=mock_response, delay_ms=mock_delay_ms, gateway_down=mock_gateway_down)
 
     try:
@@ -235,89 +284,166 @@ def create_payment(
     state_machine.transition(db, txn.id, "ROUTE_SELECTED", metadata=routing_metadata, created_by="api", commit=False)
     state_machine.transition(db, txn.id, "AUTH_INITIATED", created_by="api")
 
-    adapter = MOCK_ADAPTERS[selected_gateway]()
-    gateway_request = GatewayPaymentRequest(
-        merchant_reference=txn.merchant_order_id,
-        amount_paise=txn.amount_paise,
-        currency=txn.currency,
-        payment_method=txn.payment_method,
-        mock=mock,
-    )
-    result = adapter.authorize(gateway_request)
+    # attempted_gateways seeds the exclusion set a failover's routing call
+    # passes to GatewayRouter.select() -- the gateway tried here can never
+    # be re-selected. See module docstring's "Bounded cross-gateway
+    # failover" section.
+    attempted_gateways: set[str] = {selected_gateway}
 
-    # Circuit breaker: only ever reflects whether the GATEWAY answered
-    # coherently, never whether THIS payment was approved -- see module
-    # docstring and app/services/circuit_breaker.py. commit=False here:
-    # batched into the final transition+idempotency commit below (see
-    # module docstring's "Performance pass" note).
-    if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
-        circuit_breaker.record_success(db, selected_gateway, payment_method=body.payment_method, commit=False)
-    else:
-        circuit_breaker.record_failure(db, selected_gateway, payment_method=body.payment_method, commit=False)
+    for attempt_number in range(1, MAX_AUTHORIZATION_ATTEMPTS + 1):
+        attempt_mock = (
+            mock
+            if attempt_number == 1 or mock_failover_response is None
+            else MockControl(response=mock_failover_response, delay_ms=mock_delay_ms, gateway_down=mock_gateway_down)
+        )
+        adapter = MOCK_ADAPTERS[selected_gateway]()
+        gateway_request = GatewayPaymentRequest(
+            merchant_reference=txn.merchant_order_id,
+            amount_paise=txn.amount_paise,
+            currency=txn.currency,
+            payment_method=txn.payment_method,
+            mock=attempt_mock,
+        )
+        result = adapter.authorize(gateway_request)
 
-    gateway_response_log = redact_gateway_response({
-        "category": result.category.value,
-        "raw_provider_status": result.raw_provider_status,
-    })
+        # Circuit breaker: always recorded against THIS attempt's own
+        # selected_gateway -- a failover's second attempt records against
+        # the second gateway, never the first. Only ever reflects whether
+        # the GATEWAY answered coherently, never whether THIS payment was
+        # approved -- see module docstring and
+        # app/services/circuit_breaker.py. commit=False here: batched into
+        # whichever commit resolves this attempt (the final transition+
+        # idempotency commit for a terminal outcome, or the AUTH_FAILED/
+        # gateway_routes commit below when continuing to a second gateway).
+        if result.category in (OutcomeCategory.CONFIRMED_SUCCESS, OutcomeCategory.CONFIRMED_FAILURE):
+            circuit_breaker.record_success(db, selected_gateway, payment_method=body.payment_method, commit=False)
+        else:
+            circuit_breaker.record_failure(db, selected_gateway, payment_method=body.payment_method, commit=False)
 
-    if result.category == OutcomeCategory.CONFIRMED_SUCCESS:
-        # TransactionStateMachine.transition() only writes gateway_reference
-        # into the audit log, not onto the transactions row itself -- set it
-        # explicitly here (same pattern as txn.gateway above) so it's
-        # committed together with the state change below.
-        txn.gateway_reference = result.gateway_reference
-        txn = state_machine.transition(
+        gateway_response_log = redact_gateway_response({
+            "category": result.category.value,
+            "raw_provider_status": result.raw_provider_status,
+        })
+
+        if result.category == OutcomeCategory.CONFIRMED_SUCCESS:
+            # TransactionStateMachine.transition() only writes gateway_reference
+            # into the audit log, not onto the transactions row itself -- set it
+            # explicitly here (same pattern as txn.gateway above) so it's
+            # committed together with the state change below.
+            txn.gateway_reference = result.gateway_reference
+            txn = state_machine.transition(
+                db,
+                txn.id,
+                "AUTHORISED",
+                gateway_reference=result.gateway_reference,
+                gateway_response=gateway_response_log,
+                created_by=f"gateway:{selected_gateway}",
+                commit=False,
+            )
+            response = _to_response(txn, result.category.value)
+            # Computed once, reused below -- model_dump(mode="json") does real
+            # recursive serialization work (datetime/UUID formatting, etc.);
+            # calling it twice for the identical object was pure waste (see
+            # docs/performance-diagnosis-p95.md's CPU-bound finding).
+            response_dict = response.model_dump(mode="json")
+            idempotency_service.complete(
+                db, current_merchant.id, idempotency_key, response_code=201,
+                response_body=response_dict,
+            )  # commit=True (default) -- this is the one commit for the whole post-gateway batch.
+            return JSONResponse(status_code=201, content=response_dict)
+
+        if result.category == OutcomeCategory.CONFIRMED_FAILURE:
+            txn.gateway_reference = result.gateway_reference
+            txn = state_machine.transition(
+                db,
+                txn.id,
+                "AUTH_FAILED",
+                gateway_reference=result.gateway_reference,
+                gateway_response=gateway_response_log,
+                created_by=f"gateway:{selected_gateway}",
+                commit=False,
+            )
+
+            # Bounded cross-gateway failover -- see module docstring. ALL
+            # THREE conditions must hold, or this is a normal, terminal
+            # AUTH_FAILED exactly as before this feature existed.
+            can_attempt_failover = (
+                attempt_number < MAX_AUTHORIZATION_ATTEMPTS
+                and result.retry_safety == RetrySafety.SAFE_TO_RETRY
+                and selected_gateway in FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS
+            )
+
+            if can_attempt_failover:
+                try:
+                    winning_score = gateway_router.select(
+                        db, txn.id, payment_method=body.payment_method,
+                        exclude=frozenset(attempted_gateways),
+                        # gateway_routes' pre-existing unique index allows
+                        # at most ONE selected=True row ever per
+                        # transaction -- unchanged, per the no-schema-
+                        # changes constraint. The failover winner is still
+                        # fully recorded, just in transaction_state_log's
+                        # ROUTE_SELECTED event below, not a second
+                        # gateway_routes "selected" flag. See
+                        # GatewayRouter.select()'s own docstring.
+                        persist_as_selected=False,
+                    )
+                except NoAvailableGatewayError:
+                    # No eligible second gateway -- clean terminal handling,
+                    # same shape as "not eligible at all" below. The
+                    # AUTH_FAILED transition above is still only flushed,
+                    # not committed (select() raises before writing or
+                    # committing anything when the candidate set is empty)
+                    # -- idempotency_service.complete() below commits it,
+                    # identically to the non-failover terminal path.
+                    can_attempt_failover = False
+                else:
+                    # select() just committed internally (its gateway_routes
+                    # rows + the AUTH_FAILED transition flushed above,
+                    # together) -- AUTH_FAILED is now durable BEFORE the
+                    # next gateway is ever called, the same "durable before
+                    # an external call" invariant the original
+                    # ROUTE_SELECTED+AUTH_INITIATED batch already relies on.
+                    next_gateway = winning_score.gateway
+                    attempted_gateways.add(next_gateway)
+                    txn.gateway = next_gateway
+                    failover_metadata = {
+                        "selected_gateway": next_gateway,
+                        "selection_method": "routed_failover",
+                        "failed_over_from": selected_gateway,
+                        "score": float(winning_score.score),
+                    }
+                    state_machine.transition(
+                        db, txn.id, "ROUTE_SELECTED", metadata=failover_metadata, created_by="api", commit=False,
+                    )
+                    state_machine.transition(db, txn.id, "AUTH_INITIATED", created_by="api")
+                    selected_gateway = next_gateway
+                    continue
+
+            if not can_attempt_failover:
+                response = _to_response(txn, result.category.value)
+                response_dict = response.model_dump(mode="json")
+                idempotency_service.complete(
+                    db, current_merchant.id, idempotency_key, response_code=201,
+                    response_body=response_dict,
+                )
+                return JSONResponse(status_code=201, content=response_dict)
+
+        # PENDING_OR_PROCESSING / AMBIGUOUS_OR_UNKNOWN / UNRECOGNIZED_PROVIDER_RESPONSE:
+        # no state transition, no idempotency resolution, and NEVER a
+        # failover candidate (module docstring) -- we don't know whether a
+        # charge occurred, so a second gateway attempt here risks a real
+        # double charge. Transaction stays AUTH_INITIATED; idempotency key
+        # stays PROCESSING. Still recorded in the audit trail (Phase 3) as
+        # a non-transitioning event, so "we called the gateway and learned
+        # nothing confirmed" is traceable too.
+        txn = state_machine.log_non_transition_event(
             db,
             txn.id,
-            "AUTHORISED",
+            f"GATEWAY_OUTCOME_{result.category.value.upper()}",
             gateway_reference=result.gateway_reference,
             gateway_response=gateway_response_log,
             created_by=f"gateway:{selected_gateway}",
-            commit=False,
         )
         response = _to_response(txn, result.category.value)
-        # Computed once, reused below -- model_dump(mode="json") does real
-        # recursive serialization work (datetime/UUID formatting, etc.);
-        # calling it twice for the identical object was pure waste (see
-        # docs/performance-diagnosis-p95.md's CPU-bound finding).
-        response_dict = response.model_dump(mode="json")
-        idempotency_service.complete(
-            db, current_merchant.id, idempotency_key, response_code=201,
-            response_body=response_dict,
-        )  # commit=True (default) -- this is the one commit for the whole post-gateway batch.
-        return JSONResponse(status_code=201, content=response_dict)
-
-    if result.category == OutcomeCategory.CONFIRMED_FAILURE:
-        txn.gateway_reference = result.gateway_reference
-        txn = state_machine.transition(
-            db,
-            txn.id,
-            "AUTH_FAILED",
-            gateway_reference=result.gateway_reference,
-            gateway_response=gateway_response_log,
-            created_by=f"gateway:{selected_gateway}",
-            commit=False,
-        )
-        response = _to_response(txn, result.category.value)
-        response_dict = response.model_dump(mode="json")
-        idempotency_service.complete(
-            db, current_merchant.id, idempotency_key, response_code=201,
-            response_body=response_dict,
-        )
-        return JSONResponse(status_code=201, content=response_dict)
-
-    # PENDING_OR_PROCESSING / AMBIGUOUS_OR_UNKNOWN / UNRECOGNIZED_PROVIDER_RESPONSE:
-    # no state transition, no idempotency resolution. Transaction stays
-    # AUTH_INITIATED; idempotency key stays PROCESSING. Still recorded in
-    # the audit trail (Phase 3) as a non-transitioning event, so "we
-    # called the gateway and learned nothing confirmed" is traceable too.
-    txn = state_machine.log_non_transition_event(
-        db,
-        txn.id,
-        f"GATEWAY_OUTCOME_{result.category.value.upper()}",
-        gateway_reference=result.gateway_reference,
-        gateway_response=gateway_response_log,
-        created_by=f"gateway:{selected_gateway}",
-    )
-    response = _to_response(txn, result.category.value)
-    return JSONResponse(status_code=202, content=response.model_dump(mode="json"))
+        return JSONResponse(status_code=202, content=response.model_dump(mode="json"))

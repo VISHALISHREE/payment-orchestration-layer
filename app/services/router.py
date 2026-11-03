@@ -50,15 +50,24 @@ Every gateway considered is recorded in `gateway_routes` with its full
 score breakdown; the winner is marked selected=True -- the table's own
 partial unique index enforces at most one winner per transaction.
 
-Deliberately NOT implemented here, per this project's own prior,
-carefully-reasoned conclusion
-(docs/payment-outcome-design-proposal.md Sections 2.0-2.3): automatic
-cross-gateway FAILOVER within a single request. No decline reason has
-been verified RetrySafety.SAFE_TO_RETRY yet for any provider, so
-retrying payment creation against a second gateway after the first
-attempt's outcome is still not something this project can do safely.
-This router selects ONE gateway per call; what the caller does with a
-non-success outcome is a separate decision, out of this module's scope.
+Cross-gateway FAILOVER within a single request is orchestrated by the
+caller (app/api/payments.py), not by this module -- this router still
+only selects ONE gateway per call. What makes a bounded failover attempt
+safe to build on top of this router is the `exclude` parameter on
+`select()` below: a failover attempt passes the already-tried gateway(s)
+there, guaranteeing the same gateway can never be re-selected, while
+circuit-breaker filtering/HALF_OPEN handling/scoring all apply unchanged
+to whatever candidates remain.
+
+Per this project's own prior, carefully-reasoned conclusion
+(docs/payment-outcome-design-proposal.md Sections 2.0-2.3), the caller
+only invokes a second `select()` call for a CONFIRMED_FAILURE outcome
+whose `RetrySafety` is explicitly `SAFE_TO_RETRY` AND whose provider has
+no known, documented retry-safety gap (condition 3) -- see
+app.gateways.base.FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS. No real
+adapter's decline currently satisfies that gate (only a named, mock-only
+test scenario does); this router has no awareness of that policy at all
+-- it just scores whatever candidate set it's given.
 """
 
 from __future__ import annotations
@@ -116,10 +125,14 @@ class GatewayRouter:
             )
         return config
 
-    def _candidates(self, session: Session, payment_method: str | None) -> list[GatewayConfig]:
+    def _candidates(
+        self, session: Session, payment_method: str | None, exclude: frozenset[str] | None = None
+    ) -> list[GatewayConfig]:
         all_configs = (
             session.execute(select(GatewayConfig).where(GatewayConfig.enabled.is_(True))).scalars().all()
         )
+        if exclude:
+            all_configs = [c for c in all_configs if c.gateway not in exclude]
         if payment_method is None:
             return list(all_configs)
         return [
@@ -135,15 +148,51 @@ class GatewayRouter:
         return (value - lo) / (hi - lo)
 
     def select(
-        self, session: Session, transaction_id: uuid.UUID, payment_method: str | None = None
+        self,
+        session: Session,
+        transaction_id: uuid.UUID,
+        payment_method: str | None = None,
+        *,
+        exclude: frozenset[str] | None = None,
+        persist_as_selected: bool = True,
     ) -> GatewayScore:
-        """Scores all eligible gateways, records every candidate (and the
-        winner) to gateway_routes, and returns the winning GatewayScore.
+        """Scores all eligible gateways, records every candidate (and,
+        normally, the winner) to gateway_routes, and returns the winning
+        GatewayScore.
 
-        Raises NoAvailableGatewayError if no gateway is eligible at all.
+        `exclude` removes named gateways from candidacy entirely, BEFORE
+        scoring -- same treatment as a disabled gateway (never scored,
+        never written to gateway_routes for this call), not merely a
+        down-rank. This is what lets a cross-gateway failover attempt
+        (app/api/payments.py) guarantee it can never re-select a gateway
+        that was already tried for this same payment: the previously-
+        attempted gateway(s) are passed here, not checked after the fact.
+
+        `persist_as_selected` (default True): whether the winning
+        candidate's gateway_routes row is written with `selected=True`.
+        MUST be False for any call after the first one made for a given
+        transaction_id -- `gateway_routes` has a pre-existing, unchanged
+        partial unique index (`ix_gateway_routes_one_selected_per_
+        transaction`) enforcing AT MOST ONE selected=True row EVER per
+        transaction, at the database level. This index was not designed
+        with multiple routing events per transaction in mind and cannot
+        be changed here (no schema/migration changes permitted for this
+        feature) -- so a failover's second `select()` call still scores
+        and records every candidate it considered (for the same
+        transparency/debuggability as the first call), just never flips
+        `selected=True` on any of them. The authoritative record of which
+        gateway a failover attempt actually used is the corresponding
+        ROUTE_SELECTED entry in `transaction_state_log` (its
+        `event_metadata.selected_gateway`), not a second gateway_routes
+        "selected" flag -- see app/api/payments.py.
+
+        Raises NoAvailableGatewayError if no gateway is eligible at all
+        (including when `exclude` is why the candidate set is empty --
+        e.g. only one gateway was ever enabled/available, and it was
+        already tried).
         """
         weights = self._weights(session)
-        candidates = self._candidates(session, payment_method)
+        candidates = self._candidates(session, payment_method, exclude=exclude)
 
         # Circuit-open gateways are excluded entirely, not merely
         # down-scored -- PDF A3.3. Availability and metrics are both
@@ -230,7 +279,7 @@ class GatewayRouter:
                     cost_component=round(s.cost_component, 4),
                     health_component=round(s.health_component, 4),
                     fit_component=round(s.fit_component, 4),
-                    selected=(s.gateway == winner.gateway),
+                    selected=(persist_as_selected and s.gateway == winner.gateway),
                 )
             )
         session.commit()

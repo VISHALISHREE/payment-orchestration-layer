@@ -1,4 +1,5 @@
 from app.gateways.base import (
+    FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS,
     GatewayResult,
     MockControl,
     OutcomeCategory,
@@ -24,6 +25,7 @@ MOCK_ADAPTERS: dict[str, type[PaymentGatewayAdapter]] = {
 }
 
 __all__ = [
+    "FAILOVER_RETRY_POLICY_VERIFIED_GATEWAYS",
     "GatewayResult",
     "MockControl",
     "OutcomeCategory",

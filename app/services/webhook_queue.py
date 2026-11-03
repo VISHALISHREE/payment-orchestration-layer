@@ -1,4 +1,15 @@
-"""Database operations for webhook queue processing and retries."""
+"""Database operations for webhook queue processing and retries.
+
+Crash recovery (lease/timeout mechanism): see `reap_abandoned_webhooks()`
+and its module-level docstring below for the full design. Summary: no
+schema change was needed or made -- `next_retry_at` is reused for a
+SECOND meaning, conditional on `status`. When `status == 'FAILED'`, it
+means what it always has ("next eligible retry time"). When
+`status == 'PROCESSING'`, it means "this processing lease expires at" --
+set by `claim_next_webhook()` the moment a row is claimed. A row is only
+ever in one status at a time, so this is never ambiguous, just
+non-obvious from the column name alone -- hence this note.
+"""
 
 from __future__ import annotations
 
@@ -20,9 +31,34 @@ from app.services.state_machine import TransactionStateMachine
 
 CLAIMABLE_STATUSES = ("PENDING", "FAILED")
 
+# How long a worker has to finish processing a claimed item before it's
+# considered abandoned and eligible for another worker to reclaim (via
+# reap_abandoned_webhooks(), below). Chosen against this project's own
+# measured processing time, not guessed: even under the heaviest real
+# load tested (docs/performance-diagnosis-p95.md's 100-VU k6 benchmark),
+# individual DB operations completed in well under a second, and
+# process_claimed_webhook() does FEWER operations than a payment-creation
+# request. 120 seconds is a wide margin above any realistic processing
+# duration -- long enough that a merely slow (not crashed) worker is
+# never at real risk of its lease nominally "expiring" while genuinely
+# still working (and even if the clock-based lease did lapse during truly
+# slow processing, the row-lock check in reap_abandoned_webhooks still
+# prevents it from ever being stolen -- see that function's docstring),
+# while short enough that a genuinely crashed worker's abandoned item
+# doesn't sit unrecovered for an unreasonable time. Configurable here if
+# a different environment's realistic processing time changes.
+LEASE_DURATION_SECONDS = 120
+
 
 def claim_next_webhook(db: Session) -> WebhookQueue | None:
-    """Claim one eligible webhook without competing with other workers."""
+    """Claim one eligible webhook without competing with other workers.
+
+    Sets a processing LEASE (`next_retry_at = now + LEASE_DURATION_SECONDS`)
+    at the same time as marking the row PROCESSING -- see
+    reap_abandoned_webhooks() for how this lease is used to recover a row
+    abandoned by a crashed worker, and the module docstring for why this
+    doesn't require a schema change.
+    """
     now = datetime.now(timezone.utc)
 
     statement = (
@@ -48,6 +84,7 @@ def claim_next_webhook(db: Session) -> WebhookQueue | None:
             return None
 
         item.status = "PROCESSING"
+        item.next_retry_at = now + timedelta(seconds=LEASE_DURATION_SECONDS)
         db.commit()
         db.refresh(item)
 
@@ -56,6 +93,88 @@ def claim_next_webhook(db: Session) -> WebhookQueue | None:
     except Exception:
         db.rollback()
         raise
+
+
+def reap_abandoned_webhooks(db: Session) -> bool:
+    """Recover ONE webhook_queue row abandoned by a crashed worker.
+
+    A row is eligible if `status == 'PROCESSING'` AND its lease has
+    lapsed -- `next_retry_at <= now()`, OR `next_retry_at IS NULL`
+    (a row claimed by a pre-this-feature worker, which never set a
+    lease at all; treating "no lease recorded" as immediately eligible
+    makes any such legacy stuck row self-heal on the very first reap
+    pass after this code is deployed, with no manual data fix needed).
+
+    Safety: uses the EXACT same `SELECT ... FOR UPDATE SKIP LOCKED`
+    pattern as claim_next_webhook(). This is what actually makes it safe
+    to never steal a row still being worked on by a LIVE worker,
+    regardless of what the lease timestamp says: process_claimed_webhook()
+    holds its own `FOR UPDATE` lock on the row for the ENTIRE duration of
+    real processing (from its initial SELECT to its own final commit) --
+    a worker that is merely slow (GC pause, a slow query), not crashed,
+    is still holding that lock, so this function's own
+    `FOR UPDATE SKIP LOCKED` simply skips the row entirely and returns
+    False for it, no matter how long the clock-based lease has
+    technically been expired. This function can only ever successfully
+    acquire a row whose claiming transaction has GENUINELY ended --
+    either committed (in which case `status` is no longer 'PROCESSING',
+    so the WHERE clause already excludes it) or aborted/disconnected
+    (a real crash, which is exactly what this exists to recover from).
+
+    Recovery itself is NOT a new code path: once a row is locked, this
+    calls the EXISTING mark_webhook_failed() -- the same function a
+    normal processing failure uses -- so retry_count incrementing,
+    exponential backoff, and DLQ-on-exhaustion are all exactly the
+    existing, already-tested behavior, applied uniformly to "processing
+    failed because the worker crashed" the same way as any other
+    failure. retry_count is incremented EXACTLY ONCE per reaped row,
+    by that one mark_webhook_failed() call -- this function does not
+    touch retry_count itself.
+
+    What happens to the crashed worker's old in-memory reference to this
+    item, if it somehow comes back (e.g. a long GC pause, not a real
+    crash): see process_claimed_webhook()'s and mark_webhook_completed()'s
+    own `WHERE status == 'PROCESSING'` guards -- both already return a
+    clean "not found" result instead of acting, once this function has
+    changed the row's status away from PROCESSING. No code change was
+    needed there; those guards already existed and already provide this
+    protection.
+
+    Returns True if a row was reaped, False if there was nothing
+    eligible right now.
+    """
+    now = datetime.now(timezone.utc)
+
+    statement = (
+        select(WebhookQueue)
+        .where(
+            WebhookQueue.status == "PROCESSING",
+            or_(
+                WebhookQueue.next_retry_at.is_(None),
+                WebhookQueue.next_retry_at <= now,
+            ),
+        )
+        .order_by(WebhookQueue.created_at, WebhookQueue.id)
+        .with_for_update(skip_locked=True)
+        .limit(1)
+    )
+
+    try:
+        item = db.execute(statement).scalar_one_or_none()
+
+        if item is None:
+            db.rollback()
+            return False
+
+        webhook_id = item.id
+    except Exception:
+        db.rollback()
+        raise
+
+    mark_webhook_failed(
+        db, webhook_id, "Abandoned: processing lease expired (worker likely crashed)."
+    )
+    return True
 
 
 def mark_webhook_completed(db: Session, webhook_id: int) -> bool:

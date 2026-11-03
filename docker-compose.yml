@@ -54,7 +54,10 @@ services:
       - "8000:8000"
     # Migrations run on every container start (idempotent -- Alembic
     # no-ops if already at head), so the app is always schema-current
-    # without a separate manual step. See README.md for details.
+    # without a separate manual step. See README.md for details. The
+    # `worker` service below depends on THIS service being healthy
+    # (not just started) specifically so it never races this migration
+    # step -- only `app` ever runs `alembic upgrade head`.
     #
     # --workers 4 matches the PDF B4.1 test VM's 4 vCPUs. This project's
     # payment creation flow holds one DB connection per request for the
@@ -65,7 +68,55 @@ services:
     # each with its own 40-connection pool ceiling (20 + 20 overflow,
     # app/db/session.py), gives real additional concurrency headroom
     # instead of forcing everything through one process's pool and GIL.
+    # --log-level warning: per docs/performance-diagnosis-p95.md, uvicorn's
+    # per-request access log under Docker's logging driver was a real,
+    # measured throughput cost at this scale.
+    #
+    # (Both of these were found reverted to --workers 1 --log-level info
+    # at the start of the webhook-queue work in this pass, apparently as
+    # an ad hoc fix for the webhook worker starting 4 duplicate copies of
+    # itself -- see app/worker.py's module docstring for the real fix:
+    # the worker is now its own process, decoupled from this count.)
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --log-level info"
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4 --log-level warning"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  worker:
+    # Processes app/models/webhook_queue.py rows -- see app/worker.py's
+    # module docstring for why this is a separate service rather than
+    # something started inside the `app` service's FastAPI process (in
+    # short: `app` runs as 4 worker PROCESSES, and an in-process webhook
+    # worker would start 4 uncoordinated copies of itself). Reuses the
+    # SAME image as `app` (no second Dockerfile to maintain), just a
+    # different command. Does NOT run migrations itself -- waits for
+    # `app` to be healthy (i.e. already migrated and serving) first, so
+    # there is never a race between two services both running
+    # `alembic upgrade head` at first startup.
+    build: .
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-payment_app}:${POSTGRES_PASSWORD:-payment_app_dev_password}@postgres:5432/${POSTGRES_DB:-payment_orchestration}
+    command: python -m app.worker
+    # unless-stopped: Docker restarts this container automatically if it
+    # exits for any reason (crash, OOM kill, an unhandled exception
+    # somehow escaping app/worker.py's own try/except) AND after a Docker
+    # daemon restart (host reboot) -- but if this service is explicitly
+    # stopped (`docker compose stop worker` / `docker stop`), Docker
+    # remembers that and will NOT restart it on the next daemon start.
+    # That "respects an explicit stop" behavior is why this is preferred
+    # here over `restart: always`, which would restart the container
+    # after a daemon reboot even if a human had deliberately stopped it.
+    # Scoped to `worker` only, as requested -- `app`/`postgres` are
+    # unchanged. See docs/webhook-queue.md for the fuller reasoning,
+    # including the `on-failure:N` alternative considered and not chosen.
+    restart: unless-stopped
+
 volumes:
   postgres_data:
